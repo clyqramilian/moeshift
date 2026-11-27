@@ -1068,7 +1068,14 @@ install_timing start_demand(
         }
 
         // 锁外读盘：这一步不再阻塞主线程。
-        read_expert_directv(st, expert, slot, true);
+        try {
+            read_expert_directv(st, expert, slot, true);
+        } catch (...) {
+            // Release the claim; otherwise the slot stays pending for the life of the context.
+            std::lock_guard<std::mutex> lock(st.mutex);
+            st.slot_to_expert[(size_t) slot] = kSlotFree;
+            throw;
+        }
 
         std::lock_guard<std::mutex> lock(st.mutex);
         publish_slot_in_window(st, expert, slot);
@@ -1138,6 +1145,7 @@ install_timing start_demand(
         std::atomic<int> next{0};
         std::atomic<int> n_read{0};
         std::atomic<int64_t> n_bytes{0};
+        std::vector<uint8_t> failed((size_t) n, 0);
         auto read_one = [&]() {
             for (;;) {
                 const int i = next.fetch_add(1, std::memory_order_relaxed);
@@ -1150,7 +1158,7 @@ install_timing start_demand(
                     n_read.fetch_add(1, std::memory_order_relaxed);
                     n_bytes.fetch_add((int64_t) st.pack_bytes, std::memory_order_relaxed);
                 } catch (...) {
-                    q[i].slot = -1;
+                    failed[(size_t) i] = 1;
                 }
             }
         };
@@ -1169,6 +1177,15 @@ install_timing start_demand(
             }
         }
 
+        // q flattens tasks in order; mark failed reads so their slots are released, not published.
+        for (size_t il = 0, k = 0; il < tasks.size(); ++il) {
+            for (auto & t : tasks[il]) {
+                if (failed[k++]) {
+                    t.first = -1;
+                }
+            }
+        }
+
         size_t n_pub = 0;
         std::vector<prewarm_place> placed;
         placed.reserve((size_t) n);
@@ -1179,7 +1196,9 @@ install_timing start_demand(
             auto & st = layers[il];
             auto pub_all = [&]() {
                 for (const auto & t : tasks[il]) {
-                    if (t.second >= 0 && publish_slot_in_window(st, t.first, t.second)) {
+                    if (t.first < 0) {
+                        st.slot_to_expert[(size_t) t.second] = kSlotFree;
+                    } else if (publish_slot_in_window(st, t.first, t.second)) {
                         placed.push_back({ (int32_t) il, t.first, t.second });
                         n_pub++;
                     }
