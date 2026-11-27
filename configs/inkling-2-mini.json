@@ -20,7 +20,7 @@
         "no-mmap": true
       },
       "env": {
-        "LLAMA_MOE_QUIET": 0,
+        "LLAMA_MOE_QUIET": 1,
         "LLAMA_GPU_KEEPALIVE": 1,
         "LLAMA_MOE_DECODE_WINDOW": 12,
         "LLAMA_MOE_LOOKAHEAD_PREFETCH": 1,
@@ -30,6 +30,5 @@
         "LLAMA_MOE_PROTECTED_SLOTS": 6
       }
     }
-  },
-  "check-updates": false
+  }
 }
