@@ -41,8 +41,8 @@ class Preset:
     expert_bytes: int
 
     total_gb: int
+    revision: str  # Pinned commit: the sizes above are only valid for these files.
     template: str | None = None
-    revision: str = "main"
 
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "moeshift.json"
@@ -51,14 +51,16 @@ PRESETS = (
     Preset("qwen-3.8-flash-next-rco-gsq-iq3-xxs", "IQ3_XXS",
            "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", "qwen4exp",
            ((f"IQ3_XXS/{FLASH}-00001-of-00002.gguf", 47_039_860_096),
-            (f"IQ3_XXS/{FLASH}-00002-of-00002.gguf", 28_800_138_432)), 42_912_972_800, 120),
+            (f"IQ3_XXS/{FLASH}-00002-of-00002.gguf", 28_800_138_432)), 42_912_972_800, 120,
+           revision="ed59f92082b1e93c0e96d60a8b11aab089b52f09"),
     Preset("inkling-2-mini", "UD-Q4_K_XL",
            "unsloth/Inkling-2-Mini-GGUF", "inkling2_loop",
            (("Inkling-2-Mini-UD-Q4_K_XL.gguf", 17_629_760_736),), 15_797_846_016, 34,
            template="inkling-2-mini.json", revision="8078d149286eec7193795413b9e0643da6d11fa1"),
     Preset("qwen-3.6-35b-a3b-q6-xl", "UD-Q6_K_XL",
            "unsloth/Qwen3.6-35B-A3B-GGUF", "qwen35moe",
-           (("Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf", 31_843_777_504),), 29_154_607_104, 61),
+           (("Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf", 31_843_777_504),), 29_154_607_104, 61,
+           revision="a483e9e6cbd595906af30beda3187c2663a1118c"),
 )
 
 
