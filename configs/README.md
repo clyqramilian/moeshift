@@ -89,12 +89,14 @@ below to configure a model outside the wizard.
 Lookup order: explicit `--config FILE`, then `$XDG_CONFIG_HOME/moeshift/config.json`
 (or `~/.config/moeshift/config.json`). The current directory is not searched.
 When no configuration exists, an interactive launch opens the setup wizard.
-Model file paths resolve relative to the configuration file.
+Model file paths, including `--model` and `--moe-experts` on the command line,
+resolve relative to the configuration file.
 
 The server accepts requests only for `localhost`, `127.0.0.1` or `[::1]`.
 Browser requests from pages on other origins are rejected with status 403.
 
-Command-line settings apply to every configured model. The JSON configuration is the
+Command-line settings apply to every configured model; expert settings such as
+`--moe-prefill-bank` apply only to models with `moe-experts`. The JSON configuration is the
 single source of runtime tuning: shell variables starting with `LLAMA_`, `GGML_`,
 `LES_` and `MB_` are not inherited by inference workers. Parallelism is fixed to
 1; external hosts and speculative-decoding options are rejected.

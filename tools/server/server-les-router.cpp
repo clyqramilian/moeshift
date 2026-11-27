@@ -4,6 +4,7 @@
 #include "server-models.h"
 
 #include <cpp-httplib/httplib.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
@@ -11,6 +12,9 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <set>
+#include <utility>
+#include <vector>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -173,22 +177,33 @@ struct les_worker {
 };
 
 void apply_overrides(json & config, int argc, char ** argv) {
+    const std::map<std::string, std::string> env_options{
+        {"--moe-protected-slots", "LLAMA_MOE_PROTECTED_SLOTS"},
+        {"--moe-decode-window", "LLAMA_MOE_DECODE_WINDOW"}};
+    // Expert settings apply only to SSD models, after any --moe-experts override.
+    const std::set<std::string> expert_only{"--moe-protected-slots", "--moe-decode-window", "--moe-prefill-bank",
+                                            "--moe-decode-bank", "--prefill-max-tokens"};
+    std::vector<std::pair<std::string, std::string>> overrides;
     for (int i = 0; i < argc; i += 2) {
         require(i + 1 < argc, "Expected a value for " + std::string(argv[i]));
-        const std::string key(argv[i]);
+        overrides.emplace_back(argv[i], argv[i + 1]);
+    }
+    std::stable_partition(overrides.begin(), overrides.end(),
+                          [&](const auto & item) { return !expert_only.count(item.first); });
+    for (const auto & [key, value] : overrides) {
         if (key == "--port" || key == "--timeout") {
-            config[key.substr(2)] = json::parse(argv[i + 1]);
+            config[key.substr(2)] = json::parse(value);
             continue;
         }
-        const std::map<std::string, std::string> env_options{
-            {"--moe-protected-slots", "LLAMA_MOE_PROTECTED_SLOTS"},
-            {"--moe-decode-window", "LLAMA_MOE_DECODE_WINDOW"}};
         require(key.size() > 2 && key.substr(0, 2) == "--", "Expected an option");
         for (auto & profile : config.at("models")) {
+            if (expert_only.count(key) && !profile.at("args").contains("moe-experts")) {
+                continue;
+            }
             const auto env = env_options.find(key);
-            if (env != env_options.end()) profile["env"][env->second] = argv[i + 1];
-            else if (key == "--no-mmap") profile["args"]["no-mmap"] = json::parse(argv[i + 1]);
-            else profile["args"][key.substr(2)] = argv[i + 1];
+            if (env != env_options.end()) profile["env"][env->second] = value;
+            else if (key == "--no-mmap") profile["args"]["no-mmap"] = json::parse(value);
+            else profile["args"][key.substr(2)] = value;
         }
     }
 }
@@ -210,13 +225,15 @@ void validate_config(const json & config, const std::filesystem::path & base, st
 #endif
     }
     require(access(binary.c_str(), X_OK) == 0, "Worker binary is not executable: " + binary);
-    require(config.at("host").is_string(), "host must be a string");
-    params.hostname = scalar(config.at("host"));
+    const auto host = config.value("host", json("127.0.0.1"));
+    require(host.is_string(), "host must be a string");
+    params.hostname = scalar(host);
     require(params.hostname == "127.0.0.1" || params.hostname == "::1" || params.hostname == "localhost",
             "MoEShift only accepts localhost addresses");
-    require(config.at("port").is_number_integer(), "port must be an integer");
-    require(config.at("port") > 0 && config.at("port") <= 65535, "port must be in 1..65535");
-    params.port = config.at("port").get<int>();
+    const auto port = config.value("port", json(8080));
+    require(port.is_number_integer(), "port must be an integer");
+    require(port > 0 && port <= 65535, "port must be in 1..65535");
+    params.port = port.get<int>();
     // httplib converts seconds to signed int milliseconds for poll().
     const auto timeout = config.value("timeout", json(600));
     require(timeout.is_number_integer() && timeout > 0 && timeout <= std::numeric_limits<int>::max() / 1000,
@@ -255,6 +272,11 @@ void validate_config(const json & config, const std::filesystem::path & base, st
             }
         }
         for (const auto & value : env.items()) { scalar(value.value()); }
+        if (env.contains("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH")) {
+            const auto depth = scalar(env.at("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH"));
+            require(!depth.empty() && depth.size() <= 2 && depth.find_first_not_of("0123456789") == std::string::npos &&
+                    std::stoi(depth) <= 16, "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH must be an integer in 0..16");
+        }
         if (env.contains("LLAMA_MOE_PROTECTED_SLOTS") && scalar(env.at("LLAMA_MOE_PROTECTED_SLOTS")) != "0") {
             require(env.contains("LLAMA_MOE_DECODE_WINDOW") && scalar(env.at("LLAMA_MOE_DECODE_WINDOW")) == "12" &&
                     env.contains("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH") && scalar(env.at("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH")) == "3" &&

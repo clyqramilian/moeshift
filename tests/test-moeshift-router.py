@@ -184,11 +184,9 @@ class RouterTest(RouterFixture):
 
     def test_cli_overrides(self):
         self.stop()
-        del self.config["models"]["b"]
-        self.path.write_text(json.dumps(self.config))
         self.proc = subprocess.Popen(
-            [BINARY, "--config", str(self.path), "--ctx-size", "8192", "--timeout", "1200",
-             "--moe-protected-slots", "23", "--moe-decode-window", "12"],
+            [BINARY, "--config", str(self.path), "--moe-prefill-bank", "128", "--ctx-size", "8192",
+             "--timeout", "1200", "--moe-protected-slots", "23", "--moe-decode-window", "12"],
             env=dict(os.environ, MOESHIFT_ROUTER_TEST_LOG=str(self.events)),
             stdout=self.log, stderr=self.log)
         deadline = time.monotonic() + 5
@@ -203,6 +201,12 @@ class RouterTest(RouterFixture):
         self.assertEqual(response["args"]["--ctx-size"], "8192")
         self.assertEqual(response["args"]["--timeout"], "1200")
         self.assertEqual(response["env"]["LLAMA_MOE_PROTECTED_SLOTS"], "23")
+        self.assertEqual(response["args"]["--moe-prefill-bank"], "128")
+        # Expert overrides skip the ordinary GGUF profile instead of rejecting the configuration.
+        response = self.infer("b")
+        self.assertEqual(response["args"]["--ctx-size"], "8192")
+        self.assertNotIn("--moe-prefill-bank", response["args"])
+        self.assertNotIn("LLAMA_MOE_PROTECTED_SLOTS", response["env"])
 
     def raw_request(self, method, headers, body=b""):
         with socket.create_connection(("127.0.0.1", self.port), timeout=15) as sock:
@@ -252,6 +256,22 @@ class RouterTest(RouterFixture):
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"config.json", result.stderr)
         self.assertFalse(marker.exists())
+
+    def test_prefetch_depth_validation(self):
+        for depth in ("-1", "17", "x"):
+            with self.subTest(depth=depth):
+                self.config["models"]["a"]["env"]["LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH"] = depth
+                self.path.write_text(json.dumps(self.config))
+                result = subprocess.run([BINARY, "--config", str(self.path)], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH must be an integer in 0..16", result.stderr)
+
+    def test_host_and_port_default(self):
+        del self.config["host"], self.config["port"]
+        self.path.write_text(json.dumps(self.config))
+        result = subprocess.run([BINARY, "--config", str(self.path), "--port", "0"], capture_output=True, timeout=5)
+        self.assertIn(b"port must be in 1..65535", result.stderr)
+        self.assertNotIn(b"host", result.stderr)
 
     def test_routing_environment_reuse_failure_recovery_and_cleanup(self):
         self.assertFalse(self.events.exists(), "Models must load lazily")
