@@ -174,3 +174,7 @@ apps/
 # PyTorch checkpoint directories
 pt/
 tools/omni/**/pt/
+
+# Local git worktrees
+
+/.worktrees/
