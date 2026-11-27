@@ -234,9 +234,14 @@ def verify(args: argparse.Namespace, *, verbose=True) -> int:
     if manifest_path.is_dir():
         manifest_path = manifest_path / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    expected, metadata = collect_entries(model_paths, parse_layers(args.layers))
+    layers = parse_layers(args.layers)
+    expected, metadata = collect_entries(model_paths, layers)
     expected_by_name = {entry["tensor_name"]: entry for entry in expected}
     entries = manifest.get("entries", [])
+    if layers is not None:
+        # A full extraction also lists layers outside the requested ones.
+        entries = [entry for entry in entries
+                   if (info := tensor_info(entry["tensor_name"])) is None or info[0] in layers]
 
     with ExitStack() as stack:
         sources = [stack.enter_context(path.open("rb")) for path in model_paths]
