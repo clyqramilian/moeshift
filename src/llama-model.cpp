@@ -2219,9 +2219,10 @@ int32_t llama_model::moe_prefetch_slots() const {
     if (!on) {
         return 0;
     }
+    // Must match llama_moe_slot_runtime: 0..16, otherwise the default of 8.
     const char * d = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH");
-    int32_t k = d ? atoi(d) : 8;
-    return std::max(0, std::min(k, 64));
+    const int32_t k = d ? atoi(d) : 8;
+    return k >= 0 && k <= 16 ? k : 8;
 }
 
 const llama_moe_experts_entry * llama_model::moe_experts_entry(const char * tensor_name) const {
