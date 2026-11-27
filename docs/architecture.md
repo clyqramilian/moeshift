@@ -114,8 +114,9 @@ the runtime's explicit expert cache.
 ## 4. Configuration and request lifecycle
 
 The server resolves one JSON configuration and applies supported CLI overrides.
-If no local or user configuration exists, the installed template is copied to
-the user configuration path on first launch, preserving existing files.
+Without `--config`, only the user configuration path is read; the current
+directory is not searched. If no user configuration exists, an interactive
+launch runs the setup wizard, which writes it without replacing existing files.
 Relative model paths resolve against the configuration's directory. Runtime
 settings belong to the model configuration: inherited shell tuning variables are filtered
 before the worker environment is constructed.

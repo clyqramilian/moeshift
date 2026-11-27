@@ -238,6 +238,21 @@ class RouterTest(RouterFixture):
                 if origin:
                     self.assertIn(f"access-control-allow-origin: {origin.lower()}", head)
 
+    def test_current_directory_config_is_ignored(self):
+        marker = self.root / "worker ran"
+        script = self.root / "planted"
+        script.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+        script.chmod(0o755)
+        planted = dict(self.config, binary=str(script))
+        (self.root / "moeshift.json").write_text(json.dumps(planted))
+        home = self.root / "home"
+        home.mkdir()
+        result = subprocess.run([BINARY], cwd=self.root, capture_output=True, timeout=5, stdin=subprocess.DEVNULL,
+                                env=dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=""))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"config.json", result.stderr)
+        self.assertFalse(marker.exists())
+
     def test_routing_environment_reuse_failure_recovery_and_cleanup(self):
         self.assertFalse(self.events.exists(), "Models must load lazily")
         self.assertEqual([v["id"] for v in self.request("GET", "/v1/models")[1]["data"]], ["a", "b", "fail"])

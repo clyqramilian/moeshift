@@ -68,14 +68,15 @@ int main(int argc, char ** argv) {
             return 0;
         }
         try {
-            std::filesystem::path config = "moeshift.json";
+            // The current directory is not searched: a config there could start another worker binary.
+            std::filesystem::path config;
             int first = 1;
             bool user_file = false;
             if (argc > 1 && std::string(argv[1]) == "--config") {
                 if (argc < 3) { std::cerr << "moeshift: --config requires a file\n"; return 1; }
                 config = argv[2];
                 first = 3;
-            } else if (!std::filesystem::exists(std::filesystem::symlink_status(config))) {
+            } else {
                 const char * xdg = std::getenv("XDG_CONFIG_HOME");
                 const char * home = std::getenv("HOME");
                 if (xdg && *xdg) config = std::filesystem::path(xdg) / "moeshift/config.json";
