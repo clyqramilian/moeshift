@@ -204,6 +204,40 @@ class RouterTest(RouterFixture):
         self.assertEqual(response["args"]["--timeout"], "1200")
         self.assertEqual(response["env"]["LLAMA_MOE_PROTECTED_SLOTS"], "23")
 
+    def raw_request(self, method, headers, body=b""):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=15) as sock:
+            lines = [f"{method} /v1/chat/completions HTTP/1.1", *(f"{k}: {v}" for k, v in headers.items()),
+                     f"Content-Length: {len(body)}", "Connection: close", "", ""]
+            sock.sendall("\r\n".join(lines).encode() + body)
+            data = b""
+            while chunk := sock.recv(65536):
+                data += chunk
+        head = data.split(b"\r\n\r\n", 1)[0].decode().lower()
+        return int(head.split()[1]), head
+
+    def test_local_origins_and_hosts_only(self):
+        body = json.dumps({"model": "a", "messages": []}).encode()
+        local = f"127.0.0.1:{self.port}"
+        for headers in ({"Host": local, "Origin": "https://example.com"},
+                        {"Host": local, "Origin": "null"},
+                        {"Host": local, "Origin": "http://localhost.example.com"},
+                        {"Host": f"rebind.example.com:{self.port}"}):
+            with self.subTest(headers=headers):
+                for method in ("POST", "OPTIONS"):
+                    status, head = self.raw_request(method, {**headers, "Content-Type": "text/plain"}, body)
+                    self.assertEqual(status, 403)
+                    self.assertNotIn("access-control-allow-origin", head)
+        for host, origin in ((local, f"http://localhost:{self.port}"), (f"localhost:{self.port}", "http://[::1]:5173"),
+                             (f"[::1]:{self.port}", None)):
+            with self.subTest(host=host, origin=origin):
+                headers = {"Host": host, "Content-Type": "application/json"}
+                if origin:
+                    headers["Origin"] = origin
+                status, head = self.raw_request("POST", headers, body)
+                self.assertEqual(status, 200)
+                if origin:
+                    self.assertIn(f"access-control-allow-origin: {origin.lower()}", head)
+
     def test_routing_environment_reuse_failure_recovery_and_cleanup(self):
         self.assertFalse(self.events.exists(), "Models must load lazily")
         self.assertEqual([v["id"] for v in self.request("GET", "/v1/models")[1]["data"]], ["a", "b", "fail"])

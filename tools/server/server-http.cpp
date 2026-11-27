@@ -5,6 +5,8 @@
 
 #include <cpp-httplib/httplib.h>
 
+#include <algorithm>
+#include <cctype>
 #include <functional>
 #include <future>
 #include <memory>
@@ -73,6 +75,29 @@ struct gcp_params {
         return val;
     }
 };
+
+// True for "localhost", "127.0.0.1" or "[::1]", optionally followed by ":port".
+static bool is_loopback_authority(const std::string & authority) {
+    std::string host = authority;
+    std::string port;
+    if (string_starts_with(host, "[")) {
+        const auto end = host.find(']');
+        if (end == std::string::npos) {
+            return false;
+        }
+        port = host.substr(end + 1);
+        host = host.substr(1, end - 1);
+    } else if (const auto colon = host.find(':'); colon != std::string::npos) {
+        port = host.substr(colon);
+        host = host.substr(0, colon);
+    }
+    if (!port.empty() && (port.size() == 1 || port[0] != ':' ||
+                          port.find_first_not_of("0123456789", 1) != std::string::npos)) {
+        return false;
+    }
+    std::transform(host.begin(), host.end(), host.begin(), [](unsigned char c) { return std::tolower(c); });
+    return host == "localhost" || host == "127.0.0.1" || host == "::1";
+}
 
 bool server_http_context::init(const common_params & params) {
     const gcp_params gcp;
@@ -263,9 +288,39 @@ bool server_http_context::init(const common_params & params) {
         return true;
     };
 
+    // MoEShift serves localhost only: reject other Host names (DNS rebinding) and browser
+    // requests from non-local pages, which could otherwise use the server without a key.
+    auto middleware_local_only = [](const httplib::Request & req, httplib::Response & res) {
+        const auto host = req.get_header_value("Host");
+        const auto origin = req.get_header_value("Origin");
+        const bool local_origin = string_starts_with(origin, "http://") ? is_loopback_authority(origin.substr(7))
+                                : string_starts_with(origin, "https://") ? is_loopback_authority(origin.substr(8))
+                                : false;
+        if ((host.empty() || is_loopback_authority(host)) && (!req.has_header("Origin") || local_origin)) {
+            return true;
+        }
+        res.status = 403;
+        res.set_content(
+            safe_json_to_str(json {
+                {"error", {
+                    {"message", "MoEShift accepts requests from localhost only"},
+                    {"type", "authentication_error"},
+                    {"code", 403}
+                }}
+            }),
+            "application/json; charset=utf-8"
+        );
+        return false;
+    };
+
     // register server middlewares
-    srv->set_pre_routing_handler([middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
-        res.set_header("Access-Control-Allow-Origin", req.get_header_value("Origin"));
+    srv->set_pre_routing_handler([middleware_local_only, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
+        if (!middleware_local_only(req, res)) {
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        if (req.has_header("Origin")) {
+            res.set_header("Access-Control-Allow-Origin", req.get_header_value("Origin"));
+        }
         // If this is OPTIONS request, skip validation because browsers don't include Authorization header
         if (req.method == "OPTIONS") {
             res.set_header("Access-Control-Allow-Credentials", "true");

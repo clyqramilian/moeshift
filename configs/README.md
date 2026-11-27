@@ -91,6 +91,9 @@ Lookup order: explicit `--config FILE`, `moeshift.json` in the current directory
 (or `~/.config/moeshift/config.json`). When none exists, an interactive launch opens the setup wizard.
 Model file paths resolve relative to the configuration file.
 
+The server accepts requests only for `localhost`, `127.0.0.1` or `[::1]`.
+Browser requests from pages on other origins are rejected with status 403.
+
 Command-line settings apply to every configured model. The JSON configuration is the
 single source of runtime tuning: shell variables starting with `LLAMA_`, `GGML_`,
 `LES_` and `MB_` are not inherited by inference workers. Parallelism is fixed to
