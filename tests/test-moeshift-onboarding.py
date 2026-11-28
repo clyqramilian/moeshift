@@ -252,5 +252,37 @@ print("reconstructing file: 50%|###| 4.10kB / 8.20kB", flush=True)
         self.assertEqual(target.with_suffix(".gguf.part").read_bytes(), b"ab")
 
 
+class ExpertsVerifyTest(unittest.TestCase):
+    def test_verify_layers_on_full_extraction(self):
+        import argparse
+        import experts
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        model = root / "model.gguf"
+        writer = GGUFWriter(model, "qwen35moe")
+        writer.add_uint32("qwen35moe.expert_count", 2)
+        writer.add_uint32("qwen35moe.expert_used_count", 1)
+        for layer in range(3):
+            writer.add_tensor(f"blk.{layer}.ffn_gate_exps.weight",
+                              np.full((2, 8, 8), layer, dtype=np.float32))
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+        out = root / "experts"
+        with redirect_stdout(StringIO()):
+            experts.extract(argparse.Namespace(model=model, out_dir=out, layers=None, force=False))
+            for layers in (None, "1", "0,2"):
+                with self.subTest(layers=layers):
+                    self.assertEqual(experts.verify(argparse.Namespace(
+                        model=model, experts=out, layers=layers, metadata_only=False)), 0)
+            # Layers that were never extracted are still reported.
+            partial = root / "partial"
+            experts.extract(argparse.Namespace(model=model, out_dir=partial, layers="0", force=False))
+            with self.assertRaisesRegex(SystemExit, "does not match"):
+                experts.verify(argparse.Namespace(model=model, experts=partial, layers="0-1", metadata_only=True))
+
+
 if __name__ == "__main__":
     unittest.main()
