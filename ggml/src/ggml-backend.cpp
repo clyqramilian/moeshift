@@ -825,6 +825,13 @@ struct ggml_backend_sched {
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
 
+    // decode handoff (ggml_backend_sched_set_handoff); disabled while handoff_eligible is NULL
+    ggml_backend_sched_handoff_eligible handoff_eligible;
+    void * handoff_user_data;
+    int handoff_spin_us;
+    bool handoff_resolved;
+    const struct ggml_backend_handoff_i * handoff_iface[GGML_SCHED_MAX_BACKENDS];
+
     char * context_buffer;
     size_t context_buffer_size;
 
@@ -1550,9 +1557,160 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
+// decode handoff (see ggml_backend_sched_set_handoff and docs/les/decode-handoff.md)
+
+static ggml_backend_buffer_t ggml_backend_sched_handoff_buffer(const struct ggml_tensor * t) {
+    return t->view_src ? t->view_src->buffer : t->buffer;
+}
+
+// Host split c sits between two splits of one handoff-capable backend, contains only eligible
+// nodes, and exchanges data with that backend through CPU-addressable memory only. Copies that
+// would need the backend queue (private buffers, async copies, user inputs) disqualify it,
+// because the queue holds a gated command buffer while the host split runs.
+static bool ggml_backend_sched_handoff_ok(ggml_backend_sched_t sched, int c) {
+    if (!sched->handoff_eligible || sched->callback_eval || sched->n_copies != 1) {
+        return false;
+    }
+    if (c < 1 || c + 1 >= sched->n_splits) {
+        return false;
+    }
+    const struct ggml_backend_sched_split * prev = &sched->splits[c - 1];
+    const struct ggml_backend_sched_split * host = &sched->splits[c];
+    const struct ggml_backend_sched_split * next = &sched->splits[c + 1];
+    if (prev->backend_id != next->backend_id || host->backend_id == next->backend_id ||
+        sched->handoff_iface[next->backend_id] == NULL) {
+        return false;
+    }
+    ggml_backend_t host_backend = sched->backends[host->backend_id];
+    ggml_backend_t dev_backend  = sched->backends[next->backend_id];
+    ggml_backend_dev_t host_dev = ggml_backend_get_device(host_backend);
+    if (!host_dev || ggml_backend_dev_type(host_dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return false;
+    }
+    if (host->graph.n_nodes == 0 || host->n_inputs == 0 || next->n_inputs == 0) {
+        return false;
+    }
+    bool any = false;
+    for (int i = 0; i < host->graph.n_nodes; i++) {
+        const struct ggml_tensor * node = host->graph.nodes[i];
+        if (ggml_is_view_op(node->op) || node->op == GGML_OP_NONE) {
+            continue;
+        }
+        if (!sched->handoff_eligible(node, sched->handoff_user_data)) {
+            return false;
+        }
+        any = true;
+    }
+    if (!any) {
+        return false;
+    }
+    for (int i = 0; i < host->n_inputs; i++) {
+        struct ggml_tensor * input = host->inputs[i];
+        struct ggml_tensor * copy  = tensor_copy(input, host->backend_id, sched->cur_copy);
+        ggml_backend_buffer_t src_buf = ggml_backend_sched_handoff_buffer(input);
+        ggml_backend_buffer_t dst_buf = ggml_backend_sched_handoff_buffer(copy);
+        if ((input->flags & GGML_TENSOR_FLAG_INPUT) ||
+            ggml_backend_sched_get_tensor_backend(sched, input) != dev_backend ||
+            !src_buf || !dst_buf ||
+            !ggml_backend_buffer_is_host_addressable(src_buf) || !ggml_backend_buffer_is_host(dst_buf)) {
+            return false;
+        }
+    }
+    for (int i = 0; i < next->n_inputs; i++) {
+        struct ggml_tensor * input = next->inputs[i];
+        struct ggml_tensor * copy  = tensor_copy(input, next->backend_id, sched->cur_copy);
+        ggml_backend_buffer_t src_buf = ggml_backend_sched_handoff_buffer(input);
+        ggml_backend_buffer_t dst_buf = ggml_backend_sched_handoff_buffer(copy);
+        if ((input->flags & GGML_TENSOR_FLAG_INPUT) ||
+            ggml_backend_sched_get_tensor_backend(sched, input) != host_backend ||
+            !src_buf || !dst_buf ||
+            !ggml_backend_buffer_is_host(src_buf) || !ggml_backend_buffer_is_host_addressable(dst_buf)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Runs host split c and submits split c + 1. `done` is the completion value signaled after split c - 1.
+// *handled = false means the backend declined; the caller then runs both splits normally.
+static enum ggml_status ggml_backend_sched_compute_handoff(ggml_backend_sched_t sched, int c, uint64_t done, bool * handled) {
+    struct ggml_backend_sched_split * host = &sched->splits[c];
+    struct ggml_backend_sched_split * next = &sched->splits[c + 1];
+    ggml_backend_t host_backend = sched->backends[host->backend_id];
+    ggml_backend_t dev_backend  = sched->backends[next->backend_id];
+    const struct ggml_backend_handoff_i * h = sched->handoff_iface[next->backend_id];
+
+    // 1. submit the readiness-free prefix of the next split behind a gate while split c - 1 still runs
+    uint64_t gate = 0;
+    enum ggml_status ec = h->compute_prefix(dev_backend, &next->graph, &gate);
+    *handled = ec != GGML_STATUS_SUCCESS || gate != 0;
+    if (ec != GGML_STATUS_SUCCESS || gate == 0) {
+        return ec;
+    }
+
+    // 2. wait for split c - 1 by its completion value. The queue now holds the gated prefix, so
+    //    ggml_backend_synchronize(dev_backend) would never return before step 4.
+    h->wait(dev_backend, done, sched->handoff_spin_us);
+
+    // on failure, let the gated prefix run on zeroed (in-range) inputs and drain it before returning
+    auto abandon = [&]() {
+        for (int i = 0; i < next->n_inputs; i++) {
+            struct ggml_tensor * copy = tensor_copy(next->inputs[i], next->backend_id, sched->cur_copy);
+            memset(copy->data, 0, ggml_nbytes(copy));
+        }
+        h->finish(dev_backend, gate, false);
+        ggml_backend_synchronize(dev_backend);
+    };
+
+    try {
+        // 3. host split; every copy below is a CPU memcpy (checked by ggml_backend_sched_handoff_ok)
+        for (int i = 0; i < host->n_inputs; i++) {
+            struct ggml_tensor * input = host->inputs[i];
+            ggml_backend_tensor_copy(input, tensor_copy(input, host->backend_id, sched->cur_copy));
+        }
+        ec = ggml_backend_graph_compute_async(host_backend, &host->graph);
+        if (ec == GGML_STATUS_SUCCESS) {
+            ggml_backend_synchronize(host_backend);
+            for (int i = 0; i < next->n_inputs; i++) {
+                struct ggml_tensor * input = next->inputs[i];
+                ggml_backend_tensor_copy(input, tensor_copy(input, next->backend_id, sched->cur_copy));
+            }
+        }
+    } catch (...) {
+        abandon();
+        throw;
+    }
+    if (ec != GGML_STATUS_SUCCESS) {
+        abandon();
+        return ec;
+    }
+
+    // 4. release the gate (the device starts the prefix), then submit the remaining nodes
+    return h->finish(dev_backend, gate, true);
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
+
+    // decode handoff: positions are fixed before the first split is submitted, because the split
+    // before a handoff queues its completion signal right after its own submission
+    std::vector<char> handoff;
+    uint64_t handoff_done = 0;
+    if (sched->handoff_eligible) {
+        handoff.resize(sched->n_splits);
+        int n_handoff = 0;
+        for (int c = 0; c < sched->n_splits; c++) {
+            handoff[c] = ggml_backend_sched_handoff_ok(sched, c);
+            n_handoff += handoff[c];
+        }
+        if (sched->debug > 0) {
+            GGML_LOG_INFO("%s: decode handoff at %d of %d splits\n", __func__, n_handoff, sched->n_splits);
+        }
+    }
+    auto is_handoff = [&](int c) {
+        return c < (int) handoff.size() && handoff[c];
+    };
 
     ggml_tensor * prev_ids_tensor = nullptr;
     std::vector<int32_t> ids;
@@ -1562,6 +1720,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+
+        if (is_handoff(split_id)) {
+            bool handled = false;
+            enum ggml_status ec = ggml_backend_sched_compute_handoff(sched, split_id, handoff_done, &handled);
+            if (ec != GGML_STATUS_SUCCESS) {
+                return ec;
+            }
+            if (handled) {
+                // split_id + 1 has been submitted; signal its completion if a handoff follows it
+                split_id++;
+                if (is_handoff(split_id + 1)) {
+                    ggml_backend_t next_backend = sched->backends[splits[split_id].backend_id];
+                    handoff_done = sched->handoff_iface[splits[split_id].backend_id]->signal(next_backend);
+                }
+                continue;
+            }
+        }
 
         // copy the input tensors to the split backend
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -1730,6 +1905,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
             }
+        }
+
+        if (is_handoff(split_id + 1)) {
+            handoff_done = sched->handoff_iface[split_backend_id]->signal(split_backend);
         }
     }
 
@@ -1930,6 +2109,24 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+void ggml_backend_sched_set_handoff(ggml_backend_sched_t sched, ggml_backend_sched_handoff_eligible eligible, void * user_data, int spin_us) {
+    GGML_ASSERT(sched);
+    GGML_ASSERT(spin_us >= 0);
+    if (eligible && !sched->handoff_resolved) {
+        for (int b = 0; b < sched->n_backends; b++) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[b]);
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : NULL;
+            sched->handoff_iface[b] = reg
+                ? (const struct ggml_backend_handoff_i *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_handoff_i")
+                : NULL;
+        }
+        sched->handoff_resolved = true;
+    }
+    sched->handoff_eligible  = eligible;
+    sched->handoff_user_data = user_data;
+    sched->handoff_spin_us   = spin_us;
 }
 
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {

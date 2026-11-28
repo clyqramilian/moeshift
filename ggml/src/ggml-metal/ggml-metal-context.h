@@ -31,6 +31,12 @@ void ggml_metal_event_wait  (ggml_metal_t ctx, ggml_metal_event_t ev);
 
 ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx);
 
+// MoEShift decode handoff (experimental, see docs/les/decode-handoff.md)
+uint64_t         ggml_metal_handoff_signal        (ggml_metal_t ctx);
+void             ggml_metal_handoff_wait          (ggml_metal_t ctx, uint64_t value, int spin_us);
+enum ggml_status ggml_metal_handoff_compute_prefix(ggml_metal_t ctx, struct ggml_cgraph * gf, uint64_t * gate);
+enum ggml_status ggml_metal_handoff_finish        (ggml_metal_t ctx, uint64_t gate, bool submit_rest);
+
 void ggml_metal_set_n_cb            (ggml_metal_t ctx, int n_cb);
 void ggml_metal_set_abort_callback  (ggml_metal_t ctx, ggml_abort_callback abort_callback, void * user_data);
 bool ggml_metal_supports_family     (ggml_metal_t ctx, int family);

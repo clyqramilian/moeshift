@@ -156,6 +156,22 @@ extern "C" {
         void * context;
     };
 
+    // Optional decode handoff around a host split between two splits of the same backend
+    // (MoEShift, experimental, see docs/les/decode-handoff.md). Obtained with
+    // ggml_backend_reg_get_proc_address(reg, "ggml_backend_handoff_i"). Values are owned by the
+    // backend and increase monotonically for its lifetime.
+    struct ggml_backend_handoff_i {
+        // queue a device-side completion signal after all work submitted so far; returns its value
+        uint64_t         (*signal)        (ggml_backend_t backend);
+        // block until the completion value is reached; spin_us > 0 polls that long before blocking
+        void             (*wait)          (ggml_backend_t backend, uint64_t value, int spin_us);
+        // submit the nodes of graph that need no host-side state created after this call, behind a
+        // device-side wait; *gate = 0 declines (the caller must use compute instead)
+        enum ggml_status (*compute_prefix)(ggml_backend_t backend, struct ggml_cgraph * graph, uint64_t * gate);
+        // release the gate from the host, then submit the remaining nodes (or drop them)
+        enum ggml_status (*finish)        (ggml_backend_t backend, uint64_t gate, bool submit_rest);
+    };
+
     //
     // Backend device
     //

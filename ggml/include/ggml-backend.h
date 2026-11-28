@@ -356,6 +356,13 @@ extern "C" {
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 
+    // Experimental decode handoff (MoEShift, docs/les/decode-handoff.md). A host split whose nodes all
+    // satisfy `eligible` (views excepted), placed between two splits of a backend that implements the
+    // handoff interface, is synchronized with backend events: the next split is submitted behind a
+    // gate before the host split runs, instead of draining the backend queue. NULL disables it (default).
+    typedef bool (*ggml_backend_sched_handoff_eligible)(const struct ggml_tensor * node, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_handoff(ggml_backend_sched_t sched, ggml_backend_sched_handoff_eligible eligible, void * user_data, int spin_us);
+
     //
     // Meta backend
     //
