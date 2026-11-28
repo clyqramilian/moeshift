@@ -379,6 +379,18 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+bool llm_graph_rs_in_place(const llama_memory_recurrent_context * mctx, int64_t n_seqs) {
+    if (mctx->get_rs_z() >= 0) {
+        return false;
+    }
+    for (int64_t i = 0; i < n_seqs; ++i) {
+        if (mctx->s_copy((int) i) != (int32_t) (mctx->get_head() + i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_memory_recurrent_context *>(params.mctx);
 
@@ -393,6 +405,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
+    res &= rs_in_place == llm_graph_rs_in_place(mctx, params.ubatch.n_seqs);
 
     return res;
 }
@@ -728,6 +741,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->rs_in_place == llm_graph_rs_in_place(mctx->get_recr(), params.ubatch.n_seqs);
 
     return res;
 }
@@ -771,6 +785,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->rs_in_place == llm_graph_rs_in_place(mctx->get_recr(), params.ubatch.n_seqs);
 
     return res;
 }
@@ -855,6 +870,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->rs_in_place == llm_graph_rs_in_place(mctx->get_recr(), params.ubatch.n_seqs);
 
     return res;
 }
@@ -2933,7 +2949,8 @@ ggml_tensor * llm_graph_context::build_rs(
            uint32_t   rs_head,
            uint32_t   rs_size,
             int32_t   rs_zero,
-        const llm_graph_get_rows_fn & get_state_rows) const {
+        const llm_graph_get_rows_fn & get_state_rows,
+               bool   in_place) const {
 
     GGML_UNUSED(rs_size);
     ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
@@ -2946,7 +2963,11 @@ ggml_tensor * llm_graph_context::build_rs(
     // copy states
     // NOTE: assuming the copy destinations are ALL contained between rs_head and rs_head + n_rs
     // {state_size, rs_size} -> {state_size, n_seqs}
-    ggml_tensor * output_states = get_state_rows(ctx0, states, state_copy_main);
+    // in place: the states are already in their cells (rs_head..), so read them there; the
+    // caller overwrites them only after reading (gated_delta_net reads before it writes)
+    ggml_tensor * output_states = in_place ?
+        ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], (size_t) rs_head*states->nb[1]) :
+        get_state_rows(ctx0, states, state_copy_main);
     ggml_build_forward_expand(gf, output_states);
 
     // copy extra states which won't be changed further (between n_seqs and n_rs)
@@ -2977,6 +2998,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
+    inp->rs_in_place = llm_graph_rs_in_place(mctx_cur, ubatch.n_seqs);
 
     return inp;
 }
@@ -2994,12 +3016,16 @@ ggml_tensor * llm_graph_context::build_rs(
         ggml_tensor * s,
             int32_t   state_size,
             int32_t   n_seqs,
-        const llm_graph_get_rows_fn & get_state_rows) const {
+        const llm_graph_get_rows_fn & get_state_rows,
+               bool   allow_in_place) const {
     const auto * kv_state = inp->mctx;
+
+    // rollback snapshots change the cell layout, so in-place reads are limited to contexts without them
+    const bool in_place = allow_in_place && inp->rs_in_place && cparams.n_rs_seq == 0;
 
     return build_rs(s, inp->s_copy_main, inp->s_copy_extra, state_size, n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
-                    get_state_rows);
+                    get_state_rows, in_place);
 }
 
 ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(

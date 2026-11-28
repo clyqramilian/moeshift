@@ -269,7 +269,14 @@ public:
     // used in view offsets, need to match for valid graph reuse
     uint32_t head;
     int32_t rs_z;
+
+    // the states of this ubatch already sit in their destination cells, so build_rs callers
+    // that opt in read them from the cache instead of gathering a copy
+    bool rs_in_place = false;
 };
+
+// true when no cell is cleared and every sequence of the ubatch reads the cell it writes
+bool llm_graph_rs_in_place(const llama_memory_recurrent_context * mctx, int64_t n_seqs);
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
 public:
@@ -1112,7 +1119,8 @@ struct llm_graph_context {
                uint32_t   rs_head,
                uint32_t   rs_size,
                 int32_t   rs_zero,
-            const llm_graph_get_rows_fn & get_state_rows = ggml_get_rows) const;
+            const llm_graph_get_rows_fn & get_state_rows = ggml_get_rows,
+            bool      in_place = false) const;
 
     llm_graph_input_rs * build_rs_inp() const;
 
@@ -1121,7 +1129,8 @@ struct llm_graph_context {
             ggml_tensor * s,
                 int32_t   state_size,
                 int32_t   n_seqs,
-            const llm_graph_get_rows_fn & get_state_rows = ggml_get_rows) const;
+            const llm_graph_get_rows_fn & get_state_rows = ggml_get_rows,
+            bool      allow_in_place = false) const;
 
     ggml_tensor * build_rwkv_token_shift_load(
         llm_graph_input_rs * inp,
