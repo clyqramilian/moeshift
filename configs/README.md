@@ -134,6 +134,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1`; overlap prefill reads with computation |
 | `env.LLAMA_GPU_KEEPALIVE` | `1`; keep the GPU active while the worker exists; `0` disables it |
 | `env.LLAMA_MOE_QUIET` | `1` suppress expert diagnostics; `0` enables them. |
+| `env.LLAMA_MOE_DECODE_HANDOFF` | Unset (`0`). **Experimental draft, not yet verified on Metal.** `1` synchronizes the per-layer Metal/CPU decode handoff with Metal events instead of draining the GPU queue; `2` also polls for the GPU signal, which can shorten GPU idle time per layer but keeps one CPU core busy during generation. See [decode handoff](../docs/les/decode-handoff.md). |
 
 Use the argument names as CLI overrides (`--ctx-size`, `--threads`, etc.).
 `--no-mmap true/false` overrides its JSON boolean. Cache overrides are

@@ -282,6 +282,8 @@ private:
 
     const llama_model & model;
     std::unique_ptr<llama_moe_slot_runtime> moe_slots;
+    // LLAMA_MOE_DECODE_HANDOFF: 0 off, 1 event handoff, 2 event handoff with polling (docs/les/decode-handoff.md)
+    int moe_decode_handoff = 0;
 
     llama_cparams cparams;
 
