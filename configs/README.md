@@ -126,6 +126,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `args.moe-prefill-bank`, `args.moe-decode-bank` | `512` for Flash Next, `256` for Qwen3.6 and `128` for Inkling. Larger prefill banks use more RAM. All presets retain `0` shared slots during decode. |
 | `args.n-gpu-layers`, `args.flash-attn` | `99`, `on`; expert execution requires Metal |
 | `args.cache-type-k`, `args.cache-type-v` | `q8_0` KV quantization; the Qwen4Exp indexer stores keys only |
+| `args.cache-ram` | `8192` MiB; host memory for saved conversation states that let a returning conversation skip prompt processing. `0` disables it. Lower it to bound worst-case memory use. |
 | `args.no-mmap` | `true` for explicit reads of model weights |
 | `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer |
 | `env.LLAMA_MOE_PROTECTED_SLOTS` | `24` additional protected slots for Qwen and `6` for Inkling. Larger values use more RAM and can reduce SSD reads. Set to `0` to disable the protected tier. |

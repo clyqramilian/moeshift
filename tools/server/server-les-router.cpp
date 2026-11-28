@@ -272,6 +272,12 @@ void validate_config(const json & config, const std::filesystem::path & base, st
             }
         }
         for (const auto & value : env.items()) { scalar(value.value()); }
+        if (args.contains("cache-ram")) {
+            // CLI overrides arrive as strings; -1 (unlimited) is not offered.
+            const auto mib = scalar(args.at("cache-ram"));
+            require(!mib.empty() && mib.size() <= 7 && mib.find_first_not_of("0123456789") == std::string::npos,
+                    "cache-ram must be a nonnegative integer (MiB)");
+        }
         if (env.contains("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH")) {
             const auto depth = scalar(env.at("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH"));
             require(!depth.empty() && depth.size() <= 2 && depth.find_first_not_of("0123456789") == std::string::npos &&

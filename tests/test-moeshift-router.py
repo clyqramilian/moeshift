@@ -257,6 +257,32 @@ class RouterTest(RouterFixture):
         self.assertIn(b"config.json", result.stderr)
         self.assertFalse(marker.exists())
 
+    def test_cache_ram(self):
+        self.assertEqual(self.infer("a")["args"].get("--cache-ram"), None)
+        self.stop()
+        self.config["models"]["b"]["args"]["cache-ram"] = 3072
+        self.path.write_text(json.dumps(self.config))
+        self.proc = subprocess.Popen([BINARY, "--config", str(self.path), "--cache-ram", "1024"],
+                                     env=dict(os.environ, MOESHIFT_ROUTER_TEST_LOG=str(self.events)),
+                                     stdout=self.log, stderr=self.log)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                if self.request("GET", "/health")[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        self.assertEqual(self.infer("b")["args"]["--cache-ram"], "1024")
+        self.stop()
+        for value in (-1, "1.5", "x"):
+            with self.subTest(value=value):
+                self.config["models"]["b"]["args"]["cache-ram"] = value
+                self.path.write_text(json.dumps(self.config))
+                result = subprocess.run([BINARY, "--config", str(self.path)], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"cache-ram must be a nonnegative integer", result.stderr)
+
     def test_prefetch_depth_validation(self):
         for depth in ("-1", "17", "x"):
             with self.subTest(depth=depth):
