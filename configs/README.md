@@ -84,6 +84,26 @@ below to configure a model outside the wizard.
 4. Save the file and run `moeshift`. Use the displayed API URL and the model
    ID in your client. The first inference request loads the model.
 
+## Flash Next with Q8_0 hyper-connections (optional)
+
+The GSQ-RCO GGUF stores the four per-layer hyper-connection matrices in BF16. They are read for
+every generated token (about 1.26 GB). `tools/moe/convert_hc_q8.py` writes a first shard with
+those matrices in Q8_0 and without the expert tensors, which MoEShift reads from the prepared
+expert files. The second shard is symlinked and the prepared experts are reused.
+
+```sh
+python tools/moe/convert_hc_q8.py ~/.moeshift/models/qwen-3.8-flash-next-rco-gsq-iq3-xxs \
+  ~/.moeshift/models/qwen-3.8-flash-next-hcq8
+```
+
+Point `args.model` at the new first shard and keep `args.moe-experts` unchanged. Measured on an
+M6 with 32 GB: generation +4.7% and about 0.5 GB less worker memory. Over 8K tokens of English
+documentation perplexity was unchanged (ratio 0.9965 ± 0.0028), the mean KL divergence was 0.011
+and the top token matched 96.2% of the time, so outputs differ slightly from the published model.
+The new folder depends on the original second shard and expert files. `--strip-only` writes a
+small equivalent of the original first shard; the setup wizard cannot verify experts against a
+stripped shard.
+
 ## Configuration reference
 
 Lookup order: explicit `--config FILE`, then `$XDG_CONFIG_HOME/moeshift/config.json`
