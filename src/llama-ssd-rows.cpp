@@ -8,6 +8,8 @@
 #include <list>
 #include <mutex>
 #include <stdexcept>
+#include <string>
+#include <thread>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -98,6 +100,46 @@ void llama_ssd_rows::read_rows(const int32_t * ids, size_t count, float * output
         if (ids[i] < 0 || ids[i] >= p.rows) throw std::out_of_range("PLE SSD row index");
     }
     std::lock_guard<std::mutex> lock(p.mutex);
+    // Prefill asks for tens of thousands of scattered rows at once. Reading each distinct row
+    // directly and in parallel avoids loading a whole page per small row one read at a time.
+    constexpr size_t kParallelRows = 64;
+    constexpr size_t kReaders = 8;
+    if (count >= kParallelRows) {
+        std::vector<int32_t> unique(ids, ids + count);
+        std::sort(unique.begin(), unique.end());
+        unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+        std::vector<uint8_t> data(unique.size()*p.row_bytes);
+        const size_t n_threads = std::min(kReaders, (unique.size() + 15) / 16);
+        std::vector<std::string> errors(n_threads);
+        auto read_range = [&](size_t t) {
+            for (size_t u = t; u < unique.size(); u += n_threads) {
+                uint8_t * dst = data.data() + u*p.row_bytes;
+                const uint64_t pos = p.offset + uint64_t(unique[u])*p.row_bytes;
+                size_t done = 0;
+                while (done < p.row_bytes) {
+                    const ssize_t n = pread(p.fd, dst + done, p.row_bytes - done, off_t(pos + done));
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n <= 0) { errors[t] = "PLE SSD read failed or file was truncated"; return; }
+                    done += size_t(n);
+                }
+            }
+        };
+        std::vector<std::thread> threads;
+        for (size_t t = 1; t < n_threads; ++t) threads.emplace_back(read_range, t);
+        read_range(0);
+        for (auto & thread : threads) thread.join();
+        for (const auto & error : errors) {
+            if (!error.empty()) throw std::runtime_error(error);
+        }
+        p.reads += uint64_t(data.size());
+        for (size_t i = 0; i < count; ++i) {
+            const size_t u = size_t(std::lower_bound(unique.begin(), unique.end(), ids[i]) - unique.begin());
+            const uint8_t * row = data.data() + u*p.row_bytes;
+            if (p.decode) p.decode(row, output + i*p.columns, p.columns);
+            else memcpy(output + i*p.columns, row, p.row_bytes);
+        }
+        return;
+    }
     std::vector<uint8_t> row(p.row_bytes);
     for (size_t i = 0; i < count; ++i) {
         const uint64_t pos = p.offset + uint64_t(ids[i])*p.row_bytes;

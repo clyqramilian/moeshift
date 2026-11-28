@@ -41,6 +41,13 @@ int main() {
         auto read=reader.bytes_read();
         reader.read_rows(ids+7,1,out.data());
         assert(reader.bytes_read()==read);
+        // Large requests take the parallel direct path; duplicates and order must be preserved.
+        std::vector<int32_t> many(300);
+        for(size_t i=0;i<many.size();++i) many[i]=int32_t((i*7919)%rows);
+        many[10]=many[3]; many[299]=many[0];
+        std::vector<float> big(cols*many.size());
+        reader.read_rows(many.data(),many.size(),big.data());
+        for(size_t n=0;n<many.size();++n) for(int j=0;j<cols;++j) assert(big[n*cols+j]==src[many[n]*cols+j]);
         for(int32_t bad:{-1,rows}) {
             bool threw=false;try{reader.read_rows(&bad,1,out.data());}catch(const std::out_of_range&){threw=true;}
             assert(threw);
@@ -55,6 +62,9 @@ int main() {
         assert(ftruncate(fd,offset+100)==0);
         int32_t id=rows-1;float out[cols];threw=false;
         try{reader.read_rows(&id,1,out);}catch(const std::exception&){threw=true;}
+        assert(threw);
+        std::vector<int32_t> many(100,rows-1);std::vector<float> big(cols*many.size());threw=false;
+        try{reader.read_rows(many.data(),many.size(),big.data());}catch(const std::exception&){threw=true;}
         assert(threw);
     }
     // IQ4_NL is the actual PLE format: check nibble order, scales and page seams.
@@ -80,7 +90,16 @@ int main() {
             assert(out[i*cols+j]==expected);
         }
         assert(reader.cached_bytes()<=32768);
+        // The same decoding through the parallel path used for prefill batches.
+        std::vector<int32_t> many(200);
+        for(size_t i=0;i<many.size();++i) many[i]=int32_t((i*613+181)%rows);
+        std::vector<float> big(cols*many.size());
+        reader.read_rows(many.data(),many.size(),big.data());
+        for(size_t i=0;i<many.size();++i) for(int j=0;j<cols;++j) {
+            int b=many[i]*(cols/32)+j/32, q=j%32;
+            assert(big[i*cols+j]==float(b%4+1)*values[q<16?q:(q-16+3)%16]);
+        }
     }
     close(fd);unlink(path);ggml_free(ctx);
-    puts("SSD row bounds, page crossings, eviction, repeated reads, truncated files and Q2_0 values: PASS");
+    puts("SSD row bounds, page crossings, eviction, repeated reads, parallel batches, truncated files and Q2_0 values: PASS");
 }
