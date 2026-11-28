@@ -1708,6 +1708,55 @@ int ggml_metal_op_rwkv(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// Match gated_delta_net + the cpy that stores its final state into the recurrent cache, so the
+// kernel writes the state straight into the cache and the cpy is skipped. Adapted from upstream
+// llama.cpp PR #25788. Only the single-snapshot case (K == 1, decode without kept snapshots) is
+// matched; anything else keeps the unfused path. The gdn output has other consumers (the attention
+// output view), so unlike ggml_can_fuse this does not require the gdn to have a single use.
+static bool ggml_metal_op_can_fuse_gdn_cache(ggml_metal_op_t ctx, int idx, ggml_metal_buffer_id * cache_buf_id) {
+    const ggml_tensor * gdn = ctx->node(idx);
+
+    // the kernel no longer writes the state tail, so the gdn output must not be a graph output
+    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
+        (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) || gdn->src[5]->ne[1] != 1) {
+        return false;
+    }
+    if (idx + 1 >= ctx->n_nodes()) {
+        return false;
+    }
+
+    const ggml_tensor * cpy = ctx->node(idx + 1);
+    if (cpy->op != GGML_OP_CPY || (cpy->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+
+    const int64_t S_v    = gdn->src[2]->ne[0];
+    const int64_t H      = gdn->src[2]->ne[1];
+    const int64_t n_tok  = gdn->src[2]->ne[2];
+    const int64_t n_seqs = gdn->src[2]->ne[3];
+    const int64_t D      = S_v * S_v * H;
+
+    const ggml_tensor * src = cpy->src[0]; // view of the gdn state tail
+    const ggml_tensor * dst = cpy->src[1]; // view of the recurrent cache
+
+    if (src->op != GGML_OP_VIEW || src->view_src != gdn || !ggml_is_contiguous(src) ||
+        src->view_offs != ggml_row_size(GGML_TYPE_F32, S_v * H * n_tok * n_seqs) ||
+        ggml_nelements(src) != D * n_seqs) {
+        return false;
+    }
+
+    const int64_t expected_ne[GGML_MAX_DIMS] = { D, n_seqs, 1, 1 };
+    if (dst->type != GGML_TYPE_F32 || dst->data == nullptr ||
+        !std::equal(expected_ne, expected_ne + GGML_MAX_DIMS, dst->ne) ||
+        dst->nb[0] != ggml_type_size(GGML_TYPE_F32) ||
+        dst->nb[1] != (size_t) ggml_row_size(GGML_TYPE_F32, D)) {
+        return false;
+    }
+
+    *cache_buf_id = ggml_metal_get_buffer_id(dst);
+    return true;
+}
+
 int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -1723,6 +1772,15 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS(uint64_t, nb2, op->src[2], nb);
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
+
+    // write the final state straight into the recurrent cache when the next node is its cpy
+    ggml_metal_buffer_id state_out = { nullptr, 0 };
+    const bool fused = ctx->use_fusion && ggml_metal_op_can_fuse_gdn_cache(ctx, idx, &state_out);
+    if (!fused) {
+        // unfused: snapshots go to the dst tail, right after the attention output
+        state_out = ggml_metal_get_buffer_id(op);
+        state_out.offs += ggml_row_size(GGML_TYPE_F32, (int64_t) ne20 * ne21 * ne22 * ne23);
+    }
 
     auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
 
@@ -1756,6 +1814,7 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         /*.ns02 =*/ (int32_t) (nb02/sizeof(float)),
         /*.ns12 =*/ (int32_t) (nb12/sizeof(float)),
         /*.ns22 =*/ (int32_t) (nb22/sizeof(float)),
+        /*.state_out_stride =*/ ne20 * ne20 * ne21 * ne23,
         /*.ne0  =*/ ne0,
         /*.ne1  =*/ ne1,
         /*.ne2  =*/ ne2,
@@ -1775,12 +1834,14 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), ida++); // beta
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), ida++); // state
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++); // dst
+    ggml_metal_encoder_set_buffer  (enc, state_out,                            ida++); // state_out
 
     const int nsg = pipeline.nsg;
 
     ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
 
-    return 1;
+    // fused: the kernel already stored the state, so the cpy is consumed here
+    return fused ? 2 : 1;
 }
 
 int ggml_metal_op_solve_tri(ggml_metal_op_t ctx, int idx) {

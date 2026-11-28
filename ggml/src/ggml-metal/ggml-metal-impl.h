@@ -923,6 +923,7 @@ typedef struct {
     int32_t  ns02;
     int32_t  ns12;
     int32_t  ns22;
+    int32_t  state_out_stride; // floats between snapshot slots in state_out
     int32_t  ne0;
     int32_t  ne1;
     int32_t  ne2;
