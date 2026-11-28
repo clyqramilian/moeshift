@@ -94,6 +94,8 @@ resolve relative to the configuration file.
 
 The server accepts requests only for `localhost`, `127.0.0.1` or `[::1]`.
 Browser requests from pages on other origins are rejected with status 403.
+Pages opened from files (`Origin: null`), browser extensions and app webviews
+(for example `chrome-extension://` or `vscode-webview://`) count as other origins.
 
 Command-line settings apply to every configured model; expert settings such as
 `--moe-prefill-bank` apply only to models with `moe-experts`. The JSON configuration is the
@@ -130,7 +132,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer |
 | `env.LLAMA_MOE_PROTECTED_SLOTS` | `24` additional protected slots for Qwen and `6` for Inkling. Larger values use more RAM and can reduce SSD reads. Set to `0` to disable the protected tier. |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH` | `1`; enable predictive expert reads |
-| `env.LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`, `env.LLAMA_MOE_PREFETCH_READ` | Predict `3` experts, read `2` |
+| `env.LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`, `env.LLAMA_MOE_PREFETCH_READ` | Predict `3` experts, read `2`. Depth must be an integer in `0..16`. |
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1`; overlap prefill reads with computation |
 | `env.LLAMA_GPU_KEEPALIVE` | `1`; keep the GPU active while the worker exists; `0` disables it |
 | `env.LLAMA_MOE_QUIET` | `1` suppress expert diagnostics; `0` enables them. |
