@@ -9,6 +9,9 @@ This guide builds the `moeshift` OpenAI-compatible server with the ggml HIP back
 an AMD Radeon RX 9070 / 9070 XT (RDNA4, `gfx1201`) on Windows 11. macOS remains the
 primary platform; nothing here changes the macOS build.
 
+To build and run the whole Windows test in one command, use `scripts\windows\moeshift-eval.ps1`
+(see the [Windows test runbook](../WINDOWS_TEST.md#quick-path-one-command)).
+
 ## Current limitations on Windows
 
 - **SSD expert streaming is experimental.** On a build without Metal, `moe-experts` is accepted

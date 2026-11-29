@@ -7,6 +7,41 @@ Use: one request at a time from OpenCode against `http://127.0.0.1:8080/v1`.
 **Nothing on this page has run on Windows or on an AMD GPU yet.** Each step says what to
 expect. When a step fails, save the log and the command, then stop at that stage.
 
+## Quick path: one command
+
+[`scripts\windows\moeshift-eval.ps1`](scripts/windows/moeshift-eval.ps1) runs sections 1, 2, 5,
+6, 7 and 7b with the commands and configurations of this page, then writes a summary and one zip
+to send back (section 8). It needs only Windows PowerShell 5.1. Download the models (section 3)
+and prepare the experts (the "Prepare experts" steps of sections 6 and 7) first. Then, from the
+repository root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\moeshift-eval.ps1 -Root D:\MoEShift
+```
+
+- Stages, in order: `prereq` (Windows, HIP SDK, `clang++.exe`, VS 2022 x64 tools, CMake, Ninja,
+  Python, Git, disk, RAM, GPU and driver; stops with the fix on a hard failure), `build`,
+  `pytests`, `smoke`, `qwen-baseline`, `qwen-tiered`, `flash-baseline`, `flash-tiered`,
+  `collect`. A failed stage records the last 50 log lines and the script continues; the tiered
+  stages need a passing baseline.
+- Everything goes to `D:\MoEShift\eval`: `configs\`, `logs\`, `results\`, `profiles\`,
+  `summary.md` (status, decode and prompt tok/s, TTFT at 4k/16k/32k, hit rates, NVMe reads, peak
+  RAM/VRAM per stage) and `moeshift-eval-<commit>-<time>.zip`. Send the zip.
+- `-DryRun` prints every command and writes the configs without running anything.
+  `-Stages smoke,qwen-baseline,collect` runs a subset, `-SkipBuild` uses the existing build,
+  `-Threads N` sets the physical core count, `-QwenSweepFile`/`-FlashSweepFile` take a sweep dump
+  or prewarm table (for example from the Mac) instead of recording one, and
+  `-TieredVramExpertMiB`/`-TieredRamCacheMiB` change the 7b values. See
+  `Get-Help .\scripts\windows\moeshift-eval.ps1 -Detailed`.
+- The script starts the server as in section 4 (cmd redirection), waits for `/health`, sends the
+  test request and stops the server with CTRL_BREAK. It warns when dedicated GPU memory goes above
+  14.5 GiB. In 7b it records the usage profile with the `bench.py correctness` prompts. Flash Next
+  correctness and the tiered run use the largest `ctx-size` that worked.
+- It skips the optional runs (`-p0` in section 6; `ctx-size` 65536 in section 7 unless added
+  with `-FlashCtxSizes`), OpenCode and the Mac comparison. The script has not run on Windows yet.
+
+The manual steps below remain the reference.
+
 Markers used below:
 
 - **[S2]**: depends on the Windows build and router port (S2). The build commands come from S2.
@@ -545,6 +580,11 @@ Checked in a Linux container (no Windows, no AMD GPU, no Mac):
   slot counts in 7b are arithmetic, not log output.
 - The existing `tests/test-moeshift-onboarding.py` (12) and `tests/test-benchmarks.py` (7) still pass.
 - Synthetic prompt sizes were counted with `llama-tokenize` and `models/ggml-vocab-qwen35.gguf`.
+- `scripts/windows/moeshift-eval.ps1`: run with PowerShell 7.4 on Linux against a stand-in server
+  (the fake server of `tests/test-moeshift-bench.py`), every stage in `-DryRun` and the run stages
+  for real; its JSON configs equal the ones on this page. PSScriptAnalyzer's Windows PowerShell 5.1
+  compatibility rules report nothing. Not run on Windows: the CIM queries, the GPU memory sampler,
+  the cmd start and the CTRL_BREAK stop.
 
 Not tested at all:
 
