@@ -2,6 +2,7 @@
 #include "llama-pio.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -10,10 +11,22 @@ static size_t les_align_up(size_t value, size_t align) {
     return (value + align - 1) / align * align;
 }
 
+bool les_debug_force_upload() {
+#ifdef GGML_USE_METAL
+    return false;
+#else
+    static const bool force = [] {
+        const char * value = std::getenv("LLAMA_MOE_DEBUG_FORCE_UPLOAD");
+        return value && *value && *value != '0';
+    }();
+    return force;
+#endif
+}
+
 bool les_expert_uploader::required(const ggml_tensor * tensor) {
     const ggml_backend_buffer_t buffer = tensor && tensor->view_src ? tensor->view_src->buffer
                                                                     : (tensor ? tensor->buffer : nullptr);
-    return buffer != nullptr && !ggml_backend_buffer_is_host(buffer);
+    return buffer != nullptr && (!ggml_backend_buffer_is_host(buffer) || les_debug_force_upload());
 }
 
 les_expert_uploader::les_expert_uploader(ggml_backend_dev_t dev, size_t max_span, size_t ram_bytes,

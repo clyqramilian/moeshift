@@ -991,6 +991,9 @@ install_timing start_demand(
                 for (const auto & b : *set) {
                     const ggml_tensor * t = b.tensor->view_src ? b.tensor->view_src : b.tensor;
                     ggml_backend_dev_t d = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+                    if (!d && les_debug_force_upload()) {
+                        d = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU); // the CPU buffer type has no device
+                    }
                     if (!d || (dev && d != dev)) {
                         throw std::runtime_error("MoE device slots must all be on one GPU");
                     }

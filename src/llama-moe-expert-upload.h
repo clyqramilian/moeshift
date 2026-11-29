@@ -18,6 +18,12 @@
 #include <mutex>
 #include <vector>
 
+// Test only: LLAMA_MOE_DEBUG_FORCE_UPLOAD=1 treats host-memory slots (CPU backend) as device slots,
+// so the uploader, RAM tier, staging pool and VRAM budget run without a GPU (tests/test-moeshift-e2e.py).
+// Like LLAMA_MOE_SKIP_READ it is a diagnostic, not a tuning key: the router does not pass it to
+// workers and Metal builds ignore it.
+bool les_debug_force_upload();
+
 struct les_upload_family {
     ggml_tensor * tensor = nullptr; // slot tensor (may be a view of a shared base)
     size_t span_offset   = 0;       // offset of this family inside the packed expert span
@@ -32,7 +38,7 @@ public:
     // Reads one span into `entry` (capacity `entry_bytes`) and returns the span's offset in it.
     using read_fn = std::function<size_t(uint8_t * entry, size_t entry_bytes)>;
 
-    // True when the CPU cannot write `tensor` in place and uploads are required.
+    // True when the CPU cannot write `tensor` in place and uploads are required (or forced for tests).
     static bool required(const ggml_tensor * tensor);
 
     // `max_span`: largest packed expert span. `ram_bytes`: requested tier size (pageable); raised

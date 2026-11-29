@@ -205,7 +205,10 @@ int main(int argc, char ** argv) {
         }
 #ifndef LLAMA_LES_METAL_KEEPALIVE
         // Without Metal, experts stream into device slots of another GPU backend (HIP).
-        if (!ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
+        // LLAMA_MOE_DEBUG_FORCE_UPLOAD (test only, les_debug_force_upload) runs that path on the CPU.
+        const char * force_upload = std::getenv("LLAMA_MOE_DEBUG_FORCE_UPLOAD");
+        if (!ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) &&
+                !(force_upload && *force_upload && *force_upload != '0')) {
             std::cerr << "moeshift: expert streaming requires a GPU backend (Metal or HIP)\n";
             return 1;
         }

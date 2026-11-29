@@ -1,6 +1,7 @@
 #include "llama-moe-tensor-loader.h"
 #include "llama-model-loader.h"
 #include "llama-moe-experts.h"
+#include "llama-moe-expert-upload.h"
 #include "llama-impl.h"
 #include <algorithm>
 
@@ -148,7 +149,9 @@ void llama_moe_tensor_loader::apply_vram_budget() {
         for (const auto & kv : groups[fi]) {
             for (int il : kv.second) {
                 ggml_backend_dev_t dev = model.dev_layer(model.weight_layer_slot(model.moe_physical_layer(il)));
-                (dev && !ggml_backend_buft_is_host(ggml_backend_dev_buffer_type(dev)) ? device_memory : host_memory) = true;
+                const bool device = dev && (!ggml_backend_buft_is_host(ggml_backend_dev_buffer_type(dev)) ||
+                                            les_debug_force_upload()); // test only, see les_debug_force_upload
+                (device ? device_memory : host_memory) = true;
             }
         }
     }
