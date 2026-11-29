@@ -69,6 +69,10 @@ int main(int argc, char ** argv) {
     common_log_set_application(common_log_main(), "moeshift");
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
+#ifdef SIGBREAK
+    // The Windows router stops its worker with CTRL_BREAK.
+    std::signal(SIGBREAK, handle_signal);
+#endif
 
     if (argc < 2 || std::string(argv[1]) != "--worker") {
         if (argc == 2 && std::string(argv[1]) == "--version") {
@@ -94,13 +98,21 @@ int main(int argc, char ** argv) {
                 const char * home = std::getenv("HOME");
                 if (xdg && *xdg) config = std::filesystem::path(xdg) / "moeshift/config.json";
                 else if (home && *home) config = std::filesystem::path(home) / ".config/moeshift/config.json";
+#ifdef _WIN32
+                else if (const char * appdata = std::getenv("APPDATA"); appdata && *appdata)
+                    config = std::filesystem::path(appdata) / "moeshift/config.json";
+#endif
                 else throw std::runtime_error("Set HOME or pass --config FILE.");
                 user_file = true;
             }
 
             bool repair = false;
             if (!user_file || std::filesystem::exists(std::filesystem::symlink_status(config))) {
+#ifdef _WIN32
                 const int result = run_les_router(config.string().c_str(), stop_requested, argc - first, argv + first);
+#else
+                const int result = run_les_router(config.c_str(), stop_requested, argc - first, argv + first);
+#endif
                 if (result != invalid_router_config) return result;
                 if (!user_file) {
                     std::cerr << "Correct " << config << " and run moeshift again.\n";

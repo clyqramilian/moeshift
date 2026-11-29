@@ -24,6 +24,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 extern char ** environ;
+#else
+#include <io.h>
+#include <windows.h>
+#define isatty _isatty
+#define STDERR_FILENO 2
+#ifndef environ
+#define environ _environ
+#endif
 #endif
 
 namespace {
@@ -66,12 +74,83 @@ server_http_res_ptr error(int status, const std::string & message) {
             {"type", status >= 500 ? "server_error" : "invalid_request_error"}, {"code", status}}}});
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+// Quotes one argument so that the worker's C runtime splits the command line back into it.
+std::string quote_argument(const std::string & arg) {
+    if (!arg.empty() && arg.find_first_of(" \t\"") == std::string::npos) {
+        return arg;
+    }
+    std::string out = "\"";
+    size_t slashes = 0;
+    for (const char c : arg) {
+        if (c == '\\') {
+            ++slashes;
+            continue;
+        }
+        out.append(c == '"' ? slashes * 2 + 1 : slashes, '\\');
+        slashes = 0;
+        out.push_back(c);
+    }
+    out.append(slashes * 2, '\\');
+    out.push_back('"');
+    return out;
+}
+#endif
+
 struct les_worker {
+#ifdef _WIN32
+    HANDLE process = nullptr;
+    // Closing the job when the router exits, even abnormally, kills the worker.
+    HANDLE job = nullptr;
+    DWORD pid = 0;
+#else
     pid_t pid = -1;
+#endif
     int port = 0;
     std::string model;
 
+#ifdef _WIN32
+    bool running() {
+        if (!process) {
+            return false;
+        }
+        if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
+            return true;
+        }
+        CloseHandle(process);
+        process = nullptr;
+        pid = 0;
+        model.clear();
+        return false;
+    }
+
+    void stop() {
+        if (!running()) {
+            return;
+        }
+        // The worker runs in its own process group; CTRL_BREAK reaches only that group.
+        GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid);
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (running() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(50ms);
+        }
+        if (process) {
+            TerminateProcess(process, 1);
+            WaitForSingleObject(process, INFINITE);
+            CloseHandle(process);
+            process = nullptr;
+            pid = 0;
+        }
+        model.clear();
+    }
+
+    ~les_worker() {
+        stop();
+        if (job) {
+            CloseHandle(job);
+        }
+    }
+#else
     bool running() {
         if (pid < 0) {
             return false;
@@ -104,6 +183,7 @@ struct les_worker {
     }
 
     ~les_worker() { stop(); }
+#endif
 
     void load(const std::string & binary, const std::string & name, const json & profile,
               const std::filesystem::path & base, int timeout, const std::function<bool()> & cancelled) {
@@ -148,6 +228,48 @@ struct les_worker {
         for (const auto & item : env) {
             environment.push_back(item.first + "=" + item.second);
         }
+#ifdef _WIN32
+        std::string command_line;
+        for (const auto & arg : args) {
+            command_line += (command_line.empty() ? "" : " ") + quote_argument(arg);
+        }
+        std::sort(environment.begin(), environment.end(), [](const std::string & a, const std::string & b) {
+            return _stricmp(a.c_str(), b.c_str()) < 0;
+        });
+        std::string block;
+        for (const auto & value : environment) {
+            block += value;
+            block.push_back('\0');
+        }
+        block.push_back('\0');
+        if (!job) {
+            job = CreateJobObjectA(nullptr, nullptr);
+            require(job != nullptr, "Cannot create the worker job object");
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            require(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)),
+                    "Cannot configure the worker job object");
+        }
+        STARTUPINFOA startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION info{};
+        // Start suspended so the worker is in the job before it runs; inherit no handles (sockets).
+        if (!CreateProcessA(binary.c_str(), command_line.data(), nullptr, nullptr, FALSE,
+                            CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP, block.data(), nullptr, &startup, &info)) {
+            throw std::runtime_error("Cannot start worker: Windows error " + std::to_string(GetLastError()));
+        }
+        if (!AssignProcessToJobObject(job, info.hProcess)) {
+            const auto code = GetLastError();
+            TerminateProcess(info.hProcess, 1);
+            CloseHandle(info.hThread);
+            CloseHandle(info.hProcess);
+            throw std::runtime_error("Cannot start worker: Windows error " + std::to_string(code));
+        }
+        ResumeThread(info.hThread);
+        CloseHandle(info.hThread);
+        process = info.hProcess;
+        pid = info.dwProcessId;
+#else
         std::vector<char *> argv, envp;
         for (auto & arg : args) { argv.push_back(arg.data()); }
         for (auto & value : environment) { envp.push_back(value.data()); }
@@ -158,6 +280,7 @@ struct les_worker {
             pid = -1;
             throw std::runtime_error("Cannot start worker: " + std::string(std::strerror(rc)));
         }
+#endif
         std::cerr << "moeshift: loading " << name << " (pid " << pid << ")\n";
         const auto deadline = std::chrono::steady_clock::now() + 600s;
         httplib::Client health("127.0.0.1", port);
@@ -220,11 +343,23 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         std::vector<char> path(size);
         require(_NSGetExecutablePath(path.data(), &size) == 0, "Cannot resolve executable");
         binary = std::filesystem::canonical(path.data()).string();
+#elif defined(_WIN32)
+        std::vector<char> path(MAX_PATH);
+        DWORD size;
+        while ((size = GetModuleFileNameA(nullptr, path.data(), (DWORD) path.size())) == path.size()) {
+            path.resize(path.size() * 2);
+        }
+        require(size > 0, "Cannot resolve executable");
+        binary = std::string(path.data(), size);
 #else
         throw std::runtime_error("MoEShift requires macOS");
 #endif
     }
+#ifdef _WIN32
+    require(std::filesystem::is_regular_file(binary), "Worker binary does not exist: " + binary);
+#else
     require(access(binary.c_str(), X_OK) == 0, "Worker binary is not executable: " + binary);
+#endif
     const auto host = config.value("host", json("127.0.0.1"));
     require(host.is_string(), "host must be a string");
     params.hostname = scalar(host);
@@ -297,16 +432,9 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         aliases.insert(alias);
     }
 }
-#endif
 } // namespace
 
 int run_les_router(const char * config_path, const volatile std::sig_atomic_t & stop_requested, int argc, char ** argv) {
-#ifdef _WIN32
-    (void) config_path;
-    (void) stop_requested;
-    std::cerr << "moeshift configuration router currently requires macOS or Linux\n";
-    return 1;
-#else
     bool validating_file = false;
     try {
         const auto base = std::filesystem::absolute(config_path).parent_path();
@@ -414,5 +542,4 @@ int run_les_router(const char * config_path, const volatile std::sig_atomic_t & 
         std::cerr << "moeshift: " << (validating_file ? std::string(config_path) + ": " : "") << e.what() << '\n';
         return validating_file ? invalid_router_config : 1;
     }
-#endif
 }
