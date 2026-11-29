@@ -408,7 +408,7 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         "LLAMA_GPU_KEEPALIVE", "LLAMA_MOE_DECODE_WINDOW", "LLAMA_MOE_LOOKAHEAD_PREFETCH",
         "LLAMA_MOE_PREFETCH_READ", "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
         "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET",
-        "LLAMA_MOE_DECODE_HANDOFF"};
+        "LLAMA_MOE_DECODE_HANDOFF", "LLAMA_MOE_IO_THREADS", "LLAMA_MOE_RAM_CACHE_MIB"};
     for (const auto & entry : models.items()) {
         scalar(entry.key());
         check_keys(entry.value(), {"args", "env"});
@@ -446,6 +446,16 @@ void validate_config(const json & config, const std::filesystem::path & base, st
             const auto depth = scalar(env.at("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH"));
             require(!depth.empty() && depth.size() <= 2 && depth.find_first_not_of("0123456789") == std::string::npos &&
                     std::stoi(depth) <= 16, "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH must be an integer in 0..16");
+        }
+        if (env.contains("LLAMA_MOE_IO_THREADS")) {
+            const auto threads = scalar(env.at("LLAMA_MOE_IO_THREADS"));
+            require(!threads.empty() && threads.size() <= 2 && threads.find_first_not_of("0123456789") == std::string::npos &&
+                    std::stoi(threads) >= 1 && std::stoi(threads) <= 64, "LLAMA_MOE_IO_THREADS must be an integer in 1..64");
+        }
+        if (env.contains("LLAMA_MOE_RAM_CACHE_MIB")) {
+            const auto mib = scalar(env.at("LLAMA_MOE_RAM_CACHE_MIB"));
+            require(!mib.empty() && mib.size() <= 7 && mib.find_first_not_of("0123456789") == std::string::npos &&
+                    std::stoi(mib) <= 1048576, "LLAMA_MOE_RAM_CACHE_MIB must be an integer in 0..1048576 (MiB)");
         }
         if (env.contains("LLAMA_MOE_DECODE_HANDOFF")) {
             const auto handoff = scalar(env.at("LLAMA_MOE_DECODE_HANDOFF"));

@@ -292,6 +292,38 @@ class RouterTest(RouterFixture):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(b"LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH must be an integer in 0..16", result.stderr)
 
+    def test_expert_io_settings(self):
+        self.stop()
+        self.config["models"]["a"]["env"].update(LLAMA_MOE_IO_THREADS=8, LLAMA_MOE_RAM_CACHE_MIB=8192)
+        self.path.write_text(json.dumps(self.config))
+        self.proc = subprocess.Popen([BINARY, "--config", str(self.path)],
+                                     env=dict(os.environ, MOESHIFT_ROUTER_TEST_LOG=str(self.events)),
+                                     stdout=self.log, stderr=self.log)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                if self.request("GET", "/health")[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        response = self.infer("a")
+        self.assertEqual(response["env"]["LLAMA_MOE_IO_THREADS"], "8")
+        self.assertEqual(response["env"]["LLAMA_MOE_RAM_CACHE_MIB"], "8192")
+        self.stop()
+        for key, value, message in (
+                ("LLAMA_MOE_IO_THREADS", "0", b"LLAMA_MOE_IO_THREADS must be an integer in 1..64"),
+                ("LLAMA_MOE_IO_THREADS", "65", b"LLAMA_MOE_IO_THREADS must be an integer in 1..64"),
+                ("LLAMA_MOE_RAM_CACHE_MIB", "-1", b"LLAMA_MOE_RAM_CACHE_MIB must be an integer"),
+                ("LLAMA_MOE_RAM_CACHE_MIB", "1048577", b"LLAMA_MOE_RAM_CACHE_MIB must be an integer")):
+            with self.subTest(key=key, value=value):
+                env = dict(self.config["models"]["a"]["env"], **{key: value})
+                config = dict(self.config, models=dict(self.config["models"], a=dict(self.config["models"]["a"], env=env)))
+                self.path.write_text(json.dumps(config))
+                result = subprocess.run([BINARY, "--config", str(self.path)], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+
     def test_host_and_port_default(self):
         del self.config["host"], self.config["port"]
         self.path.write_text(json.dumps(self.config))

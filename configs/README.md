@@ -155,6 +155,8 @@ The policy scores actual router demand with a 32-step half-life.
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1`; overlap prefill reads with computation |
 | `env.LLAMA_GPU_KEEPALIVE` | `1`; keep the GPU active while the worker exists; `0` disables it |
 | `env.LLAMA_MOE_QUIET` | `1` suppress expert diagnostics; `0` enables them. |
+| `env.LLAMA_MOE_IO_THREADS` | `4`; parallel expert reads per layer (1–64). Raise it only if the storage serves more concurrent reads. |
+| `env.LLAMA_MOE_RAM_CACHE_MIB` | `0`. Discrete GPUs (HIP/CUDA) only; ignored on Metal. Host RAM tier for experts evicted from VRAM: a hit skips the SSD read. `0` keeps only the minimum staging area (about 0.1 GB). Memory is pinned when the driver allows it, so leave room for the system; on a 32 GB PC start with `8192`. See [HIP expert slots](../docs/les/hip-expert-slots.md). |
 | `env.LLAMA_MOE_DECODE_HANDOFF` | Unset (`0`). **Experimental.** `1` synchronizes the per-layer Metal/CPU decode handoff with Metal events instead of draining the GPU queue; `2` also polls for the GPU signal, which shortens GPU idle time per layer but keeps one CPU core busy during generation. Measured on Flash Next (M6): `2` about +2.8% generation, `1` no gain. See [decode handoff](../docs/les/decode-handoff.md). |
 
 Use the argument names as CLI overrides (`--ctx-size`, `--threads`, etc.).
