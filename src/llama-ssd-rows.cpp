@@ -1,24 +1,22 @@
 #include "llama-ssd-rows.h"
+#include "llama-pio.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
-#include <fcntl.h>
 #include <limits>
 #include <list>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
 struct llama_ssd_rows::impl {
     static constexpr size_t page_size = 16384;
     struct page { uint64_t offset; std::vector<uint8_t> data; };
-    int fd = -1;
+    llama_pio_file fd = llama_pio_invalid;
     uint64_t offset, end, file_size;
     int64_t columns, rows;
     size_t row_bytes, capacity;
@@ -28,7 +26,7 @@ struct llama_ssd_rows::impl {
     std::unordered_map<uint64_t, std::list<page>::iterator> pages;
     uint64_t reads = 0;
 
-    ~impl() { if (fd >= 0) close(fd); }
+    ~impl() { if (fd != llama_pio_invalid) llama_pio_close(fd); }
 
     const page & get(uint64_t pos) {
         const uint64_t aligned = pos / page_size * page_size;
@@ -49,7 +47,7 @@ struct llama_ssd_rows::impl {
         const size_t size = std::min<uint64_t>(page_size, file_size - aligned);
         size_t done = 0;
         while (done < size) {
-            ssize_t n = pread(fd, p.data.data() + done, size - done, aligned + done);
+            int64_t n = llama_pio_pread(fd, p.data.data() + done, size - done, aligned + done);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) {
                 lru.pop_front();
@@ -74,18 +72,18 @@ llama_ssd_rows::llama_ssd_rows(int fd, uint64_t offset, ggml_type type, int64_t 
     if (uint64_t(rows) > (std::numeric_limits<uint64_t>::max() - offset) / p.row_bytes) {
         throw std::invalid_argument("PLE SSD tensor extent overflows");
     }
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || st.st_size < 0 || offset + uint64_t(rows)*p.row_bytes > uint64_t(st.st_size)) {
+    p.fd = llama_pio_dup(fd);
+    if (p.fd == llama_pio_invalid) throw std::runtime_error("cannot duplicate PLE SSD descriptor");
+    const int64_t file_size = llama_pio_size(p.fd);
+    if (file_size < 0 || offset + uint64_t(rows)*p.row_bytes > uint64_t(file_size)) {
         throw std::invalid_argument("PLE SSD tensor exceeds source file");
     }
     p.decode = ggml_get_type_traits(type)->to_float;
     if (!p.decode && type != GGML_TYPE_F32) throw std::invalid_argument("unsupported PLE SSD type");
-    p.offset = offset; p.end = offset + uint64_t(rows)*p.row_bytes; p.file_size = st.st_size;
+    p.offset = offset; p.end = offset + uint64_t(rows)*p.row_bytes; p.file_size = uint64_t(file_size);
     p.columns = columns; p.rows = rows; p.capacity = cache_bytes / impl::page_size;
-    p.fd = dup(fd);
-    if (p.fd < 0) throw std::runtime_error("cannot duplicate PLE SSD descriptor");
 #ifdef __APPLE__
-    if (fcntl(p.fd, F_NOCACHE, 1) != 0 || fcntl(p.fd, F_RDAHEAD, 0) != 0) {
+    if (!llama_pio_set_nocache(p.fd, true) || !llama_pio_set_readahead(p.fd, false)) {
         throw std::runtime_error("cannot disable filesystem caching for PLE SSD reads");
     }
 #endif
@@ -117,7 +115,7 @@ void llama_ssd_rows::read_rows(const int32_t * ids, size_t count, float * output
                 const uint64_t pos = p.offset + uint64_t(unique[u])*p.row_bytes;
                 size_t done = 0;
                 while (done < p.row_bytes) {
-                    const ssize_t n = pread(p.fd, dst + done, p.row_bytes - done, off_t(pos + done));
+                    const int64_t n = llama_pio_pread(p.fd, dst + done, p.row_bytes - done, pos + done);
                     if (n < 0 && errno == EINTR) continue;
                     if (n <= 0) { errors[t] = "PLE SSD read failed or file was truncated"; return; }
                     done += size_t(n);
