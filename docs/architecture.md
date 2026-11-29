@@ -343,4 +343,5 @@ runtime topics are covered in [adaptive prefill](les/adaptive-prefill.md),
 [protected decode cache](les/protected-decode-cache.md), and
 [GPU keepalive](les/gpu-keepalive.md). The experimental, opt-in
 [decode handoff](les/decode-handoff.md) overlaps the per-layer Metal/CPU
-synchronization in decode.
+synchronization in decode; the experimental [GPU slot lookup](les/gpu-slot-lookup.md)
+draft removes it for experts already in the decode cache.

@@ -156,6 +156,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `env.LLAMA_GPU_KEEPALIVE` | `1`; keep the GPU active while the worker exists; `0` disables it |
 | `env.LLAMA_MOE_QUIET` | `1` suppress expert diagnostics; `0` enables them. |
 | `env.LLAMA_MOE_DECODE_HANDOFF` | Unset (`0`). **Experimental.** `1` synchronizes the per-layer Metal/CPU decode handoff with Metal events instead of draining the GPU queue; `2` also polls for the GPU signal, which shortens GPU idle time per layer but keeps one CPU core busy during generation. Measured on Flash Next (M6): `2` about +2.8% generation, `1` no gain. See [decode handoff](../docs/les/decode-handoff.md). |
+| `env.LLAMA_MOE_GPU_SLOT_LOOKUP` | Unset (`0`). **Experimental draft, not yet verified on a Mac.** `1` or `2` let the GPU look up decode-cache slots for experts that are already resident, so each MoE layer computes them without waiting for the CPU; the CPU still runs the cache policy and SSD reads in parallel. `2` polls for the GPU signal and keeps one CPU core busy during generation. Qwen models only; Inkling 2 rejects it. Outputs should be identical; speed is unmeasured. See [GPU slot lookup](../docs/les/gpu-slot-lookup.md). |
 
 Use the argument names as CLI overrides (`--ctx-size`, `--threads`, etc.).
 `--no-mmap true/false` overrides its JSON boolean. Cache overrides are

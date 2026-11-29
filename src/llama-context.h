@@ -284,6 +284,8 @@ private:
     std::unique_ptr<llama_moe_slot_runtime> moe_slots;
     // LLAMA_MOE_DECODE_HANDOFF: 0 off, 1 event handoff, 2 event handoff with polling (docs/les/decode-handoff.md)
     int moe_decode_handoff = 0;
+    // LLAMA_MOE_GPU_SLOT_LOOKUP: 0 off, 1/2 GPU-side resident slot lookup (docs/les/gpu-slot-lookup.md)
+    int moe_gpu_slot_lookup = 0;
 
     llama_cparams cparams;
 

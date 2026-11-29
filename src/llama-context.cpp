@@ -53,12 +53,30 @@ static bool les_decode_handoff_eligible(const ggml_tensor * node, void * /*user_
 // Polling budget for mode 2; longer than one decode layer, so the CPU rarely falls back to blocking.
 static constexpr int les_decode_handoff_spin_us = 2000;
 
+// Experimental GPU-side slot lookup for LES decode (docs/les/gpu-slot-lookup.md):
+// 0 off, 1 the Metal host thread blocks on the GPU signal, 2 it polls first (same budget as above).
+static int les_gpu_slot_lookup(llama_moe_slot_runtime * moe_slots) {
+    const char * value = std::getenv("LLAMA_MOE_GPU_SLOT_LOOKUP");
+    if (!value || !*value || std::strcmp(value, "0") == 0) {
+        return 0;
+    }
+    if (std::strcmp(value, "1") != 0 && std::strcmp(value, "2") != 0) {
+        throw std::invalid_argument("LLAMA_MOE_GPU_SLOT_LOOKUP must be 0, 1 or 2");
+    }
+    const int mode = value[0] - '0';
+    if (moe_slots) {
+        moe_slots->enable_gpu_lookup(mode == 2 ? les_decode_handoff_spin_us : 0);
+    }
+    return mode;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
     model(model),
     moe_slots(model.moe_slot_bank_enabled() ? std::make_unique<llama_moe_slot_runtime>(model) : nullptr),
     moe_decode_handoff(moe_slots ? les_decode_handoff_mode() : 0),
+    moe_gpu_slot_lookup(moe_slots ? les_gpu_slot_lookup(moe_slots.get()) : 0),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd())) {

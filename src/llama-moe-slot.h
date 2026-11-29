@@ -22,12 +22,23 @@ public:
     // Safe between llama_decode calls; in-flight prefetch is drained first.
     void set_lookahead_prefetch_depth(int depth);
     void set_lookahead_pred(ggml_tensor * pred_ids);
+    // gpu_ids: from build_gpu_lookup; the slot op then runs on the Metal host thread and returns
+    // the ids of the MISSING phase only (docs/les/gpu-slot-lookup.md).
     ggml_tensor * build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
-        int layer);
+        int layer,
+        ggml_tensor * gpu_ids = nullptr);
     void process(int layer, const ggml_tensor * expert_ids, ggml_tensor * slot_ids,
-                 const ggml_tensor * lookahead_pred = nullptr);
+                 const ggml_tensor * lookahead_pred = nullptr, const ggml_tensor * gpu_ids = nullptr);
+
+    /// LLAMA_MOE_GPU_SLOT_LOOKUP: publish each decode window's expert-to-slot map to the GPU so the
+    /// RESIDENT phase no longer waits for the CPU. Throws if this model or configuration cannot use it.
+    /// spin_us is the Metal host thread's polling budget. Call before building graphs.
+    void enable_gpu_lookup(int spin_us);
+    bool gpu_lookup_enabled() const;
+    /// Slot ids the RESIDENT phase uses: table entries of the selected experts, -1 where not visible.
+    ggml_tensor * build_gpu_lookup(ggml_context * ctx, ggml_tensor * expert_ids, int layer);
 
     /// 累加「图执行期间的专家管理耗时」（`map_custom` 回调内）。
     ///
@@ -76,6 +87,21 @@ private:
         ggml_tensor * dst,
         const ggml_tensor * a,
         const ggml_tensor * b,
+        int ith,
+        int nth,
+        void * userdata);
+    static void map_custom_gpu(
+        ggml_tensor * dst,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        int ith,
+        int nth,
+        void * userdata);
+    static void map_custom_gpu_lookahead(
+        ggml_tensor * dst,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        const ggml_tensor * c,
         int ith,
         int nth,
         void * userdata);

@@ -292,6 +292,15 @@ class RouterTest(RouterFixture):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(b"LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH must be an integer in 0..16", result.stderr)
 
+    def test_gpu_slot_lookup_validation(self):
+        for value in ("3", "-1", "on"):
+            with self.subTest(value=value):
+                self.config["models"]["a"]["env"]["LLAMA_MOE_GPU_SLOT_LOOKUP"] = value
+                self.path.write_text(json.dumps(self.config))
+                result = subprocess.run([BINARY, "--config", str(self.path)], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"LLAMA_MOE_GPU_SLOT_LOOKUP must be 0, 1 or 2", result.stderr)
+
     def test_host_and_port_default(self):
         del self.config["host"], self.config["port"]
         self.path.write_text(json.dumps(self.config))

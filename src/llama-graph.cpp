@@ -1654,10 +1654,30 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
+    const bool split_swiglu = !gate_up_exps && gate_exps && up_exps &&
+        !up_exps_b && !gate_exps_b && !up_exps_s && !gate_exps_s && !down_exps_s;
+    const bool split_situ = arch == LLM_ARCH_INKLING2_LOOP && type_op == LLM_FFN_SITU &&
+        gate_up_exps && !gate_up_exps_b;
+    const bool les_phases = llm_arch_supports_les(arch) && moe_decode_phase && n_tokens == 1 &&
+        moe_slots && !weight_before_ffn && down_exps && !down_exps_b &&
+        (split_swiglu || split_situ) && loras->empty();
+
+    // LLAMA_MOE_GPU_SLOT_LOOKUP: the RESIDENT phase takes its slot ids from the published table.
+    ggml_tensor * selected_experts_gpu = nullptr;
+    if (les_phases && moe_slots->gpu_lookup_enabled() && moe_slots->uses_layer(il)) {
+        selected_experts_gpu = moe_slots->build_gpu_lookup(ctx0, selected_experts, il);
+        cb(selected_experts_gpu, "ffn_moe_gpu_slots", il);
+    }
+
     ggml_tensor * selected_experts_mm = selected_experts;
     if (moe_slots && moe_slots->uses_layer(il)) {
-        selected_experts_mm = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il);
+        selected_experts_mm = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il, selected_experts_gpu);
         cb(selected_experts_mm, "ffn_moe_slots", il);
+    }
+    if (selected_experts_gpu) {
+        // The host op ends a Metal command buffer: keep the expert work of this layer after it.
+        ggml_build_forward_expand(gf, selected_experts_gpu);
+        ggml_build_forward_expand(gf, selected_experts_mm);
     }
 
 
@@ -1707,24 +1727,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return std::make_pair(gate, up);
     };
 
-    const bool split_swiglu = !gate_up_exps && gate_exps && up_exps &&
-        !up_exps_b && !gate_exps_b && !up_exps_s && !gate_exps_s && !down_exps_s;
-    const bool split_situ = arch == LLM_ARCH_INKLING2_LOOP && type_op == LLM_FFN_SITU &&
-        gate_up_exps && !gate_up_exps_b;
-    if (llm_arch_supports_les(arch) && moe_decode_phase && n_tokens == 1 &&
-        moe_slots && !weight_before_ffn && down_exps && !down_exps_b &&
-        (split_swiglu || split_situ) && loras->empty()) {
+    if (les_phases) {
         // Only this graph may emit signed readiness IDs; ordinary one-token prefill must not.
         static_assert(sizeof(ggml_map_custom1_op_params) <= GGML_MOE_SLOT_MARKER_PARAM*sizeof(int32_t));
         static_assert(sizeof(ggml_map_custom2_op_params) <= GGML_MOE_SLOT_MARKER_PARAM*sizeof(int32_t));
+        static_assert(sizeof(ggml_map_custom3_op_params) <= GGML_MOE_GPU_LOOKUP_SPIN_PARAM*sizeof(int32_t));
         GGML_ASSERT(selected_experts_mm->op == GGML_OP_MAP_CUSTOM1 ||
-                    selected_experts_mm->op == GGML_OP_MAP_CUSTOM2);
+                    selected_experts_mm->op == GGML_OP_MAP_CUSTOM2 ||
+                    (selected_experts_gpu && selected_experts_mm->op == GGML_OP_MAP_CUSTOM3));
         selected_experts_mm->op_params[GGML_MOE_SLOT_MARKER_PARAM] = GGML_MOE_SLOT_MARKER;
         auto * scale_up = expert_scales(up_exps_s);
         auto * scale_down = expert_scales(down_exps_s);
         auto phase = [&](ggml_moe_phase ready) {
             auto matmul = [&](ggml_tensor * weight, ggml_tensor * input) {
-                auto * result = build_lora_mm_id(weight, input, selected_experts_mm);
+                auto * ids = ready == GGML_MOE_PHASE_RESIDENT && selected_experts_gpu ? selected_experts_gpu : selected_experts_mm;
+                auto * result = build_lora_mm_id(weight, input, ids);
                 result->op_params[GGML_MOE_PHASE_PARAM] = ready;
                 return result;
             };

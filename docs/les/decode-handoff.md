@@ -130,6 +130,9 @@ This would reduce the 98 splits to about two per token.
   `ggml-metal.metal`/`ggml-metal-ops.cpp`, readiness in `bridge-cpu.mm`.
 - Worth starting only if A+B show that the CPU round trip itself is the
   remaining cost.
+- **Drafted** after A+B were measured: see [GPU slot lookup](gpu-slot-lookup.md). The draft keeps
+  the slot op and its policy unchanged and runs it on a Metal host thread instead of
+  sharing cache state with the GPU; the prefetch worker is kept away from GPU-visible slots.
 
 ### D. Smaller variants
 

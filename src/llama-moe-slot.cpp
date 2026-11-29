@@ -1,6 +1,7 @@
 #include "llama-moe-slot.h"
 #include "../ggml/src/ggml-metal/ggml-metal-impl.h"
 #include "llama-moe-protected-cache.h"
+#include "llama-moe-gpu-lookup.h"
 
 #include "ggml-backend.h"
 #include "llama-impl.h"
@@ -532,6 +533,7 @@ struct llama_moe_slot_runtime::impl {
         std::vector<uint64_t> slot_age;
         uint64_t age = 0;
         les_protected_cache protected_cache;
+        les_gpu_lookup lookup;  // LLAMA_MOE_GPU_SLOT_LOOKUP, see llama-moe-gpu-lookup.h
         std::mutex mutex;
     };
     struct map_userdata {
@@ -636,6 +638,45 @@ void join_demand() {
     for (auto & thread : demand_threads) if (thread.joinable()) thread.join();
 }
 
+#ifdef GGML_USE_METAL
+// Readiness tickets of the decode windows, keyed by the expert tensors' data for the Metal encoder.
+void ensure_demand_tickets() {
+    if (!demand_tickets.empty()) return;
+    demand_tickets.resize(layers.size(), nullptr);
+    demand_threads.resize(layers.size());
+    for (size_t il = 0; il < layers.size(); ++il) {
+        if (layers[il].dec_bindings.empty()) continue;
+        demand_tickets[il] = les_io_create();
+        for (auto & binding : layers[il].dec_bindings)
+            les_io_register(demand_tickets[il], binding.tensor->data);
+    }
+}
+#endif
+
+// GPU slot lookup: every slot op of the lookup graph completes exactly one readiness epoch of its
+// layer, after it wrote the MISSING-phase ids, because the Metal encoder waits for the next epoch.
+void signal_empty_epoch(layer_state & state) {
+#ifdef GGML_USE_METAL
+    ensure_demand_tickets();
+    const size_t layer_index = size_t(&state - layers.data());
+    auto & demand_thread = demand_threads[layer_index];
+    if (demand_thread.joinable()) demand_thread.join();
+    void * ticket = demand_tickets[layer_index];
+    if (!ticket) throw std::runtime_error("moeshift: GPU slot lookup layer has no readiness ticket");
+    les_io_signal(ticket, les_io_begin(ticket));
+#else
+    GGML_UNUSED(state);
+    throw std::runtime_error("moeshift: GPU slot lookup requires Metal");
+#endif
+}
+
+void clear_gpu_tables() {
+    for (auto & st : layers) {
+        std::lock_guard<std::mutex> lock(st.mutex);
+        st.lookup.clear();
+    }
+}
+
 install_timing start_demand(
     layer_state & state,
     const std::vector<pending_install> & pending
@@ -652,16 +693,7 @@ install_timing start_demand(
             throw std::runtime_error("moeshift: asynchronous expert reads require Metal buffers");
     }
     const size_t layer_index = size_t(&state - layers.data());
-    if (demand_tickets.empty()) {
-        demand_tickets.resize(layers.size(), nullptr);
-        demand_threads.resize(layers.size());
-        for (size_t il = 0; il < layers.size(); ++il) {
-            if (layers[il].dec_bindings.empty()) continue;
-            demand_tickets[il] = les_io_create();
-            for (auto & binding : layers[il].dec_bindings)
-                les_io_register(demand_tickets[il], binding.tensor->data);
-        }
-    }
+    ensure_demand_tickets();
     auto & demand_thread = demand_threads[layer_index];
     if (demand_thread.joinable()) demand_thread.join();
     void * demand_ticket = demand_tickets[layer_index];
@@ -958,6 +990,7 @@ install_timing start_demand(
         std::fill(st.expert_to_slot.begin(), st.expert_to_slot.end(), kSlotFree);
         std::fill(st.decode_pins.begin(), st.decode_pins.end(), 0);
         st.protected_cache.reset(st.slot_to_expert);
+        st.lookup.clear();
     }
 
     /// 预读：把一个预测专家读进**目标层自己的窗口**，与缓存共用同一片 slot 池。
@@ -995,8 +1028,10 @@ install_timing start_demand(
                                         : (prefetch_unified ? lo : st.window_start + c_il);
 
         int32_t slot = -1;
+        // With the GPU slot lookup the prefetch worker must not evict what the GPU may read.
+        const auto & pins = st.lookup.enabled() && !cache_only ? st.lookup.pins : st.decode_pins;
         if (st.protected_cache.enabled() && !cache_only) {
-            slot = st.protected_cache.miss(st.slot_to_expert, st.slot_age, st.decode_pins, {});
+            slot = st.protected_cache.miss(st.slot_to_expert, st.slot_age, pins, {});
             if (slot < 0) return -1;
         }
         for (int32_t cand = from; slot < 0 && cand < hi; ++cand) {
@@ -1011,6 +1046,10 @@ install_timing start_demand(
                 if (st.slot_to_expert[(size_t) cand] == kSlotPending) {
                     continue;
                 }
+                if (st.lookup.enabled() && !cache_only && st.slot_to_expert[(size_t) cand] >= 0 &&
+                        pins[(size_t) st.slot_to_expert[(size_t) cand]]) {
+                    continue;
+                }
                 if (st.slot_age[(size_t) cand] < oldest) {
                     oldest = st.slot_age[(size_t) cand];
                     slot = cand;
@@ -1023,6 +1062,8 @@ install_timing start_demand(
         const int32_t evicted = st.slot_to_expert[(size_t) slot];
         if (evicted >= 0) {
             st.expert_to_slot[(size_t) evicted] = kSlotFree;
+            // Prewarm only (no GPU work in flight); pins keep published experts from the worker.
+            st.lookup.unpublish(evicted);
         }
         st.slot_to_expert[(size_t) slot] = kSlotPending;   // 认领，内容尚未写入
         return slot;
@@ -1354,6 +1395,15 @@ install_timing start_demand(
 
     ~impl() {
         join_demand();
+        if (gpu_lookup) {
+            uint64_t retired = 0;
+            for (const auto & st : layers) retired += st.lookup.retired;
+            moe_log("gpu-slot-lookup: lookups=%llu soft_misses=%llu retired=%llu",
+                (unsigned long long) gpu_lookups, (unsigned long long) gpu_soft_misses,
+                (unsigned long long) retired);
+        }
+        if (gpu_table_buf) ggml_backend_buffer_free(gpu_table_buf);
+        if (gpu_table_ctx) ggml_free(gpu_table_ctx);
 #ifdef GGML_USE_METAL
         for (void * ticket : demand_tickets) les_io_destroy(ticket);
 #endif
@@ -2250,6 +2300,14 @@ install_timing start_demand(
     /// 预读每层每步只新增约 2.4 个（而不是 8 个），不会造成成批淘汰。
     bool prefetch_unified = true;
     bool was_window = false;
+    // LLAMA_MOE_GPU_SLOT_LOOKUP: tables of all layers, n_expert entries each, in a shared Metal buffer.
+    bool gpu_lookup = false;
+    int gpu_lookup_spin_us = 0;
+    ggml_context * gpu_table_ctx = nullptr;
+    ggml_backend_buffer_t gpu_table_buf = nullptr;
+    ggml_tensor * gpu_table = nullptr;
+    uint64_t gpu_soft_misses = 0;
+    uint64_t gpu_lookups = 0;
     /// 仅在 LLAMA_MOE_F_NOCACHE=auto（按阶段）时被翻转：prefill 绕、decode 不绕。
     /// 必须 atomic：主线程在 process() 里写它时**不持** fd_mutex，而 fd_for() 会被
     /// 预读 worker 的子线程调用并读它 → 无同步的并发读写。relaxed 够用：
@@ -2519,6 +2577,52 @@ void llama_moe_slot_runtime::map_custom_lookahead(
     data->runtime->add_process_ns(now_ns() - t0);
 }
 
+// GPU slot lookup host ops (docs/les/gpu-slot-lookup.md). The Metal backend runs them on its host
+// thread once the GPU reached them; an exception cannot propagate there, and the GPU waits for this
+// layer's readiness epoch, so a failure ends the process like a failed demand read.
+void llama_moe_slot_runtime::map_custom_gpu(
+        ggml_tensor * dst,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        int ith,
+        int nth,
+        void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+    auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
+    const int64_t t0 = now_ns();
+    try {
+        data->runtime->process(data->layer, a, dst, nullptr, b);
+    } catch (const std::exception & e) {
+        GGML_ABORT("moeshift: GPU slot lookup failed at layer %d: %s", data->layer, e.what());
+    }
+    data->runtime->add_process_ns(now_ns() - t0);
+}
+
+void llama_moe_slot_runtime::map_custom_gpu_lookahead(
+        ggml_tensor * dst,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        const ggml_tensor * c,
+        int ith,
+        int nth,
+        void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+    auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
+    const int64_t t0 = now_ns();
+    try {
+        data->runtime->process(data->layer, a, dst, b, c);
+    } catch (const std::exception & e) {
+        GGML_ABORT("moeshift: GPU slot lookup failed at layer %d: %s", data->layer, e.what());
+    }
+    data->runtime->add_process_ns(now_ns() - t0);
+}
+
 llama_moe_slot_runtime::llama_moe_slot_runtime(const llama_model & model) :
     pimpl(std::make_unique<impl>(model)) {
     for (auto & item : pimpl->userdata) {
@@ -2654,15 +2758,98 @@ void llama_moe_slot_runtime::set_lookahead_pred(ggml_tensor * pred_ids) {
     pimpl->lookahead_pending = pred_ids;
 }
 
-ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
+// The host op reads these after the GPU passed it, while later kernels run: keep them allocated.
+static void keep_for_host(ggml_tensor * t) {
+    ggml_set_output(t->view_src ? t->view_src : t);
+}
+
+void llama_moe_slot_runtime::enable_gpu_lookup(int spin_us) {
+    auto & p = *pimpl;
+#ifndef GGML_USE_METAL
+    GGML_UNUSED(spin_us);
+    GGML_UNUSED(p);
+    throw std::invalid_argument("LLAMA_MOE_GPU_SLOT_LOOKUP requires Metal");
+#else
+    if (!llm_arch_supports_les(p.model.arch) || p.model.arch == LLM_ARCH_INKLING2_LOOP || p.decode_aliases)
+        throw std::invalid_argument("LLAMA_MOE_GPU_SLOT_LOOKUP supports Qwen MoE decode windows only (no looped windows)");
+    if (p.decode_window <= 0)
+        throw std::invalid_argument("LLAMA_MOE_GPU_SLOT_LOOKUP requires LLAMA_MOE_DECODE_WINDOW");
+    if (p.lookahead.enabled && !p.prefetch_unified)
+        throw std::invalid_argument("LLAMA_MOE_GPU_SLOT_LOOKUP requires the unified prefetch window");
+    ggml_backend_buffer_type_t buft = nullptr;
+    for (const auto & st : p.layers) {
+        if (!st.loop_peers.empty())
+            throw std::invalid_argument("LLAMA_MOE_GPU_SLOT_LOOKUP does not support shared loop windows");
+        if (!buft && st.enabled && !st.dec_bindings.empty()) {
+            auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(st.dec_bindings[0].tensor->buffer));
+            buft = dev ? ggml_backend_dev_buffer_type(dev) : nullptr;
+        }
+    }
+    if (!buft) throw std::invalid_argument("LLAMA_MOE_GPU_SLOT_LOOKUP found no Metal decode tensors");
+
+    ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
+    p.gpu_table_ctx = ggml_init(params);
+    p.gpu_table = ggml_new_tensor_2d(p.gpu_table_ctx, GGML_TYPE_I32, p.n_expert, (int64_t) p.layers.size());
+    ggml_set_name(p.gpu_table, "les_gpu_slot_table");
+    p.gpu_table_buf = ggml_backend_alloc_ctx_tensors_from_buft(p.gpu_table_ctx, buft);
+    if (!p.gpu_table_buf || !ggml_backend_buffer_is_host(p.gpu_table_buf))
+        throw std::invalid_argument("LLAMA_MOE_GPU_SLOT_LOOKUP requires shared (CPU-visible) Metal buffers");
+    auto * table = static_cast<int32_t *>(p.gpu_table->data);
+    for (size_t il = 0; il < p.layers.size(); ++il) {
+        auto & st = p.layers[il];
+        std::fill(table + il * p.n_expert, table + (il + 1) * p.n_expert, -1);
+        if (!st.enabled || st.dec_bindings.empty()) continue;
+        std::lock_guard<std::mutex> lock(st.mutex);
+        st.lookup.attach(table + il * p.n_expert, p.n_expert);
+    }
+    p.ensure_demand_tickets();
+    p.gpu_lookup = true;
+    p.gpu_lookup_spin_us = spin_us;
+    moe_log("gpu-slot-lookup: on table=%zu bytes spin=%dus retire=%d", ggml_nbytes(p.gpu_table), spin_us,
+        p.lookahead.enabled ? (int) p.lookahead.read_n : 0);
+#endif
+}
+
+bool llama_moe_slot_runtime::gpu_lookup_enabled() const {
+    return pimpl->gpu_lookup;
+}
+
+ggml_tensor * llama_moe_slot_runtime::build_gpu_lookup(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
         int layer) {
+    GGML_ASSERT(pimpl->gpu_lookup && uses_layer(layer) && expert_ids->type == GGML_TYPE_I32);
+    const size_t row = size_t(&pimpl->decode_state(layer) - pimpl->layers.data());
+    auto * table = ggml_view_2d(ctx, pimpl->gpu_table, 1, pimpl->n_expert, sizeof(int32_t),
+        row * pimpl->gpu_table->nb[1]);
+    auto * ids = ggml_get_rows(ctx, table, expert_ids);     // [1, n_used, n_tokens], I32
+    keep_for_host(ids);
+    keep_for_host(expert_ids);
+    return ggml_reshape_2d(ctx, ids, expert_ids->ne[0], expert_ids->ne[1]);
+}
+
+ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
+        ggml_context * ctx,
+        ggml_tensor * expert_ids,
+        int layer,
+        ggml_tensor * gpu_ids) {
     if (!uses_layer(layer)) {
         return expert_ids;
     }
     ggml_tensor * pred = pimpl->lookahead_pending;
     pimpl->lookahead_pending = nullptr;
+    if (gpu_ids) {
+        ggml_tensor * op;
+        if (pimpl->lookahead.enabled && pred) {
+            keep_for_host(pred);
+            op = ggml_map_custom3(ctx, expert_ids, pred, gpu_ids, map_custom_gpu_lookahead, 1, &pimpl->userdata[(size_t) layer]);
+        } else {
+            op = ggml_map_custom2(ctx, expert_ids, gpu_ids, map_custom_gpu, 1, &pimpl->userdata[(size_t) layer]);
+        }
+        op->op_params[GGML_MOE_GPU_LOOKUP_PARAM] = GGML_MOE_GPU_LOOKUP;
+        op->op_params[GGML_MOE_GPU_LOOKUP_SPIN_PARAM] = pimpl->gpu_lookup_spin_us;
+        return op;
+    }
     if (pimpl->lookahead.enabled && pred) {
         return ggml_map_custom2(ctx, expert_ids, pred, map_custom_lookahead, 1, &pimpl->userdata[(size_t) layer]);
     }
@@ -2673,7 +2860,8 @@ void llama_moe_slot_runtime::process(
         int layer,
         const ggml_tensor * expert_ids,
         ggml_tensor * slot_ids,
-        const ggml_tensor * lookahead_pred) {
+        const ggml_tensor * lookahead_pred,
+        const ggml_tensor * gpu_ids) {
     // A layer owns its read job. The previous layer is synchronized by its GPU dependency.
     if (expert_ids->ne[1] > pimpl->window_max_rows) pimpl->join_demand();
     pimpl->demand_next_layer = -1;
@@ -2708,6 +2896,13 @@ void llama_moe_slot_runtime::process(
     const bool lookahead_step = pimpl->lookahead.enabled && window_mode;
     // Prefill overwrites the same storage: finish all previous prefetch reads first.
     if (!window_mode && pimpl->was_window) pimpl->lookahead.drain();
+    // ... and hide the decode windows from the GPU lookup until the next decode step republishes them.
+    if (!window_mode && pimpl->was_window && pimpl->gpu_lookup) pimpl->clear_gpu_tables();
+    const bool async = gpu_ids != nullptr;
+    if (async && (!window_mode || !state.lookup.enabled() || gpu_ids->ne[0] != expert_ids->ne[0] ||
+                  gpu_ids->ne[1] != expert_ids->ne[1] || gpu_ids->type != GGML_TYPE_I32)) {
+        throw std::runtime_error(format("invalid GPU slot lookup at layer %d", layer));
+    }
 
     // auto 模式下按阶段切 experts 的缓存策略：prefill 绕过、decode 不绕过。
     //
@@ -2806,6 +3001,17 @@ void llama_moe_slot_runtime::process(
             throw std::runtime_error("MoE expert id is out of range");
         }
         requested[experts[i]] = 1;
+    }
+    // What the GPU lookup saw: nothing below changes the table before sync().
+    const bool gpu_table = window_mode && state.lookup.enabled();
+    std::vector<int32_t> seen;
+    if (gpu_table) seen = state.lookup.seen(experts);
+    if (async) {
+        std::vector<int32_t> gpu;
+        pimpl->read_i32_ids(gpu_ids, gpu);
+        if (gpu != seen) {
+            throw std::runtime_error(format("GPU slot lookup at layer %d does not match the published table", layer));
+        }
     }
     if (window_mode && !state.decode_pins.empty()) {
         // A late prefetch can target another visit to the window in use by the GPU.
@@ -3008,6 +3214,28 @@ void llama_moe_slot_runtime::process(
         }
     }
 
+    if (gpu_table) {
+        // Publish before any readiness signal of this step; the next lookup happens after it.
+        state.lookup.sync(state.expert_to_slot);
+        const int landings = pimpl->lookahead.enabled ? (int) pimpl->lookahead.read_n : 0;
+        state.lookup.retire(landings, alloc_lo, alloc_hi, state.slot_to_expert, state.slot_age, requested, keep,
+            state.protected_cache.enabled() ? &state.protected_cache : nullptr);
+        state.lookup.finish_step(requested);
+        std::vector<uint8_t> reading(pimpl->n_expert, 0);
+        for (const auto & item : pending) reading[item.expert] = 1;
+        for (size_t i = 0; i < count; ++i) {
+            if (seen[i] < 0 && !reading[experts[i]]) pimpl->gpu_soft_misses++;
+        }
+        pimpl->gpu_lookups += count;
+    }
+    if (async) {
+        // The MISSING phase reads these ids after this layer's readiness epoch (below).
+        const int64_t t0 = now_ns();
+        pimpl->write_i32_ids(slot_ids, state.lookup.missing_ids(slots, seen));
+        pimpl->writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+        if (pending.empty()) pimpl->signal_empty_epoch(state);
+    }
+
     // Sparse prompts can reach a large batch size without routing to most experts.
     const bool dense_prefill = pimpl->model.arch != LLM_ARCH_INKLING2_LOOP ||
         pending.size()*4 >= (size_t) pimpl->n_expert*3;
@@ -3130,6 +3358,9 @@ void llama_moe_slot_runtime::process(
             (unsigned long long) state.protected_cache.protected_hits,
             (unsigned long long) state.protected_cache.admissions,
             state.protected_cache.count(1), state.protected_cache.count(2));
+    if (async) {
+        return;   // ids were written before the readiness signal
+    }
     // The sign encodes readiness only for the guarded Metal decode graph.
     // Cache maps and replacement ages retain their original positive slot IDs.
     if (window_mode && slot_ids->op_params[GGML_MOE_SLOT_MARKER_PARAM] == GGML_MOE_SLOT_MARKER) {
