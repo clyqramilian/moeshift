@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
@@ -35,8 +36,40 @@ TENSOR_RE = re.compile(r"^blk\.(\d+)\.(ffn_[^.]+)\.weight$")
 SPLIT_RE = re.compile(r"^(?P<prefix>.+-)(?P<index>\d+)-of-(?P<count>\d+)(?P<suffix>\.gguf)$")
 
 
+def native_path(path: Path, *, windows: bool = os.name == "nt") -> Path:
+    """Return a path for opening files; logical paths stay unprefixed in manifests and messages.
+
+    Windows rejects most paths over MAX_PATH (260) unless long paths are enabled system-wide.
+    The extended-length prefix lifts that limit for absolute paths. It also disables
+    normalization, so it is added only to absolute paths that pathlib has already normalized.
+    """
+    text = str(path)
+    if not windows or text.startswith("\\\\?\\") or not path.is_absolute():
+        return path
+    if text.startswith("\\\\"):
+        return type(path)("\\\\?\\UNC\\" + text[2:])
+    return type(path)("\\\\?\\" + text)
+
+
+def plain_path(path: Path) -> Path:
+    """Strip the Windows extended-length prefix that resolve() can return for long paths."""
+    text = str(path)
+    if text.startswith("\\\\?\\UNC\\"):
+        return type(path)("\\\\" + text[8:])
+    if text.startswith("\\\\?\\"):
+        return type(path)(text[4:])
+    return path
+
+
+def check_free_space(folder: Path, needed: int) -> None:
+    free = shutil.disk_usage(native_path(folder)).free
+    if needed > free:
+        raise SystemExit(f"'{folder}' needs {needed / 1e9:.2f} GB of free space; {free / 1e9:.2f} GB available")
+
+
 @contextmanager
 def atomic_file(path: Path, mode: str) -> Iterator[Any]:
+    path = native_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     kwargs = {} if "b" in mode else {"encoding": "utf-8"}
@@ -57,8 +90,8 @@ def scalar(reader: GGUFReader, key: str, default: Any = None) -> Any:
 
 
 def resolve_model_paths(model: Path) -> list[Path]:
-    model = model.expanduser().absolute()  # Keep shard names in symlink-based HF snapshots.
-    reader = GGUFReader(str(model), "r")
+    model = plain_path(model.expanduser().absolute())  # Keep shard names in symlink-based HF snapshots.
+    reader = GGUFReader(str(native_path(model)), "r")
     split_count = int(scalar(reader, "split.count", 1))
     if split_count == 1:
         return [model]
@@ -76,7 +109,7 @@ def resolve_model_paths(model: Path) -> list[Path]:
         )
         for index in range(1, split_count + 1)
     ]
-    missing = [str(path) for path in paths if not path.exists()]
+    missing = [str(path) for path in paths if not native_path(path).exists()]
     if missing:
         raise SystemExit(f"missing GGUF shards: {', '.join(missing)}")
     return paths
@@ -106,7 +139,7 @@ def tensor_info(name: str) -> tuple[int, str] | None:
 
 
 def collect_entries(model_paths: list[Path], layers: set[int] | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    readers = [GGUFReader(str(path), "r") for path in model_paths]
+    readers = [GGUFReader(str(native_path(path)), "r") for path in model_paths]
     first = readers[0]
     arch = str(scalar(first, "general.architecture", "unknown"))
     expert_count = int(scalar(first, f"{arch}.expert_count", 0))
@@ -168,9 +201,9 @@ def copy_range(source: Any, output: Any, offset: int, size: int, label: str) -> 
 
 def extract(args: argparse.Namespace, *, on_layer=None, verbose=True) -> int:
     model_paths = resolve_model_paths(args.model)
-    out_dir = args.out_dir.expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if not args.force and any(out_dir.iterdir()):
+    out_dir = plain_path(args.out_dir.expanduser().resolve())
+    native_path(out_dir).mkdir(parents=True, exist_ok=True)
+    if not args.force and any(native_path(out_dir).iterdir()):
         raise SystemExit(f"output directory '{out_dir}' is not empty; pass --force to overwrite")
 
     entries, metadata = collect_entries(model_paths, parse_layers(args.layers))
@@ -181,8 +214,16 @@ def extract(args: argparse.Namespace, *, on_layer=None, verbose=True) -> int:
     for entry in entries:
         by_layer[entry["layer"]].append(entry)
 
+    # Each layer is written to a temporary file before it replaces any existing file.
+    layer_bytes = {layer: sum(entry["exact_byte_length"] for entry in items) for layer, items in by_layer.items()}
+    needed = max(layer_bytes.values())
+    for layer, size in layer_bytes.items():
+        existing = native_path(out_dir / f"layer_{layer:03d}.bin")
+        needed += max(0, size - (existing.stat().st_size if existing.is_file() else 0))
+    check_free_space(out_dir, needed)
+
     with ExitStack() as stack:
-        sources = [stack.enter_context(path.open("rb")) for path in model_paths]
+        sources = [stack.enter_context(native_path(path).open("rb")) for path in model_paths]
         for index, (layer, layer_entries) in enumerate(sorted(by_layer.items()), 1):
             layer_entries.sort(key=lambda item: FAMILY_ORDER[item["tensor_family"]])
             stride = sum(entry["bytes_per_expert"] for entry in layer_entries)
@@ -230,10 +271,10 @@ def extract(args: argparse.Namespace, *, on_layer=None, verbose=True) -> int:
 
 def verify(args: argparse.Namespace, *, verbose=True) -> int:
     model_paths = resolve_model_paths(args.model)
-    manifest_path = args.experts.expanduser().resolve()
-    if manifest_path.is_dir():
+    manifest_path = plain_path(args.experts.expanduser().resolve())
+    if native_path(manifest_path).is_dir():
         manifest_path = manifest_path / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = json.loads(native_path(manifest_path).read_text(encoding="utf-8"))
     layers = parse_layers(args.layers)
     expected, metadata = collect_entries(model_paths, layers)
     expected_by_name = {entry["tensor_name"]: entry for entry in expected}
@@ -244,7 +285,7 @@ def verify(args: argparse.Namespace, *, verbose=True) -> int:
                    if (info := tensor_info(entry["tensor_name"])) is None or info[0] in layers]
 
     with ExitStack() as stack:
-        sources = [stack.enter_context(path.open("rb")) for path in model_paths]
+        sources = [stack.enter_context(native_path(path).open("rb")) for path in model_paths]
         expert_files: dict[str, Any] = {}
         for entry in entries:
             source = expected_by_name.get(entry["tensor_name"])
@@ -258,7 +299,7 @@ def verify(args: argparse.Namespace, *, verbose=True) -> int:
 
             experts = expert_files.get(entry["repacked_file"])
             if experts is None:
-                experts = stack.enter_context((manifest_path.parent / entry["repacked_file"]).open("rb"))
+                experts = stack.enter_context(native_path(manifest_path.parent / entry["repacked_file"]).open("rb"))
                 expert_files[entry["repacked_file"]] = experts
             size = entry["bytes_per_expert"]
             for expert in range(metadata["expert_count"]):
