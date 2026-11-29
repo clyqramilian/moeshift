@@ -11,13 +11,11 @@ primary platform; nothing here changes the macOS build.
 
 ## Current limitations on Windows
 
-- **Ordinary GGUF models only.** SSD expert streaming (`moe-experts`) still requires a Metal
-  build; the worker exits with "expert streaming requires a build with Metal".
-- **No configuration router yet.** `moeshift --config FILE` prints "moeshift configuration
-  router currently requires macOS or Linux". Start the server in worker mode instead
-  (see [Run](#run)). The worker serves `/health`, `/v1/models`, `/v1/chat/completions`
-  and `/v1/completions`, with one inference at a time.
-- The setup wizard requires macOS.
+- **SSD expert streaming is experimental.** On a build without Metal, `moe-experts` is accepted
+  only when a GPU backend (HIP) is present; a CPU-only build exits with "expert streaming
+  requires a GPU backend (Metal or HIP)". Use `n-gpu-layers` 99, because the device expert slots
+  require full offload. Start with an ordinary GGUF to check the build.
+- The setup wizard requires macOS. Write the configuration file by hand (see [Run](#run)).
 
 ## Prerequisites
 
@@ -101,11 +99,45 @@ The defaults suit RDNA4; the preset does not change them.
 
 ## Run
 
-Keep `%HIP_PATH%\bin` on `PATH` so the hipBLAS and rocBLAS DLLs are found. Then start the
-server in worker mode with a small ordinary GGUF:
+Keep `%HIP_PATH%\bin` on `PATH` so the hipBLAS and rocBLAS DLLs are found.
+
+### With a configuration file (normal use)
+
+Create a configuration as described in the [configuration reference](../configs/README.md),
+for example `C:\moeshift\config.json` for a small ordinary GGUF. In JSON, write Windows paths
+with forward slashes or doubled backslashes:
+
+```json
+{
+  "host": "127.0.0.1",
+  "port": 8080,
+  "models": {
+    "small": {
+      "args": {"model": "C:/models/small-model.gguf", "alias": "small",
+               "n-gpu-layers": 99, "flash-attn": "on"}
+    }
+  }
+}
+```
 
 ```powershell
 $env:Path = "$env:HIP_PATH\bin;$env:Path"
+.\build-x64-windows-hip-release\bin\moeshift.exe --config C:\moeshift\config.json
+```
+
+Without `--config`, MoEShift reads `%XDG_CONFIG_HOME%\moeshift\config.json`, then
+`%HOME%\.config\moeshift\config.json`, then `%APPDATA%\moeshift\config.json`, using the
+first of these variables that is set.
+
+The router prints `MoEShift is ready!` and the API URL. The first request for a model starts a
+worker process that loads it; requests name the model by its alias (`"model": "small"`).
+The worker runs in a Windows job object, so it exits when the router exits. Ctrl-C stops both.
+
+### Worker mode (for debugging)
+
+A worker can also be started directly, without a configuration file:
+
+```powershell
 .\build-x64-windows-hip-release\bin\moeshift.exe --worker `
   --model C:\models\small-model.gguf --n-gpu-layers 99 --flash-attn on `
   --host 127.0.0.1 --port 8080
@@ -116,9 +148,8 @@ Worker mode accepts only `--host`, `--port`, `--timeout` and the model options
 `--cache-type-k`, `--cache-type-v`, `--cache-ram`, `--threads`, `--no-mmap` and `--alias`.
 The host is always `127.0.0.1`. Stop it with Ctrl-C.
 
-The log should list the GPU, similar to `found 1 ROCm devices` and
-`AMD Radeon RX 9070 XT, gfx1201`, then end with
-`moeshift: OpenAI-compatible API listening on http://127.0.0.1:8080/v1`.
+When the model loads, the log should list the GPU, similar to `found 1 ROCm devices` and
+`AMD Radeon RX 9070 XT, gfx1201`.
 
 ## Smoke check
 
@@ -129,7 +160,7 @@ Invoke-RestMethod http://127.0.0.1:8080/health
 Invoke-RestMethod http://127.0.0.1:8080/v1/models
 
 $body = @{
-  model    = "any"
+  model    = "small"
   messages = @(@{ role = "user"; content = "Say hello in one short sentence." })
   max_tokens = 32
 } | ConvertTo-Json -Depth 4
@@ -142,10 +173,11 @@ Or with the `curl.exe` that ships with Windows:
 ```powershell
 curl.exe -s http://127.0.0.1:8080/v1/models
 curl.exe -s http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" `
-  -d '{\"messages\":[{\"role\":\"user\",\"content\":\"Say hello.\"}],\"max_tokens\":32}'
+  -d '{\"model\":\"small\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello.\"}],\"max_tokens\":32}'
 ```
 
-OpenCode and other OpenAI-compatible clients use the base URL `http://127.0.0.1:8080/v1`.
+OpenCode and other OpenAI-compatible clients use the base URL `http://127.0.0.1:8080/v1`
+and the model alias. In worker mode, the model name in requests is not checked.
 
 ## Troubleshooting
 
@@ -161,6 +193,8 @@ OpenCode and other OpenAI-compatible clients use the base URL `http://127.0.0.1:
   `System32`, which Windows loads before any DLL on `PATH`. If the log reports a HIP runtime
   that does not match the SDK, copy `amdhip64_7.dll` (and `amd_comgr*.dll`) from
   `%HIP_PATH%\bin` next to `moeshift.exe`. Upstream llama.cpp bundles them this way.
+- **`Worker failed to load model`**: the worker's own log lines above this message give the
+  cause. Run the same model in worker mode to see them directly.
 - **Debug builds**: use Release. `ggml-hip` compiles HIP sources as C++ on Windows and
   forces `-O2 -g` for Debug.
 
@@ -170,6 +204,8 @@ Checked in a Linux container (no Windows, no AMD GPU):
 
 - Linux CPU-only build of `moeshift` with `-DGGML_METAL=OFF` (GCC 13, Ninja); `moeshift --help`
   and worker-mode argument parsing run.
+- The Windows changes to the router and worker leave the Linux preprocessed source of
+  `server-les-router.cpp` and `server-les.cpp` byte-identical, so the POSIX path is unchanged.
 - mingw-w64 (GCC 13) cross-compile of the `moeshift` target for Windows. All server sources compile.
   The remaining failures are the POSIX expert I/O in `src/llama-moe-slot.cpp` and
   `src/llama-ssd-rows.cpp` (being ported separately), plus two mingw header gaps in upstream
@@ -180,7 +216,8 @@ Checked in a Linux container (no Windows, no AMD GPU):
 Not verified:
 
 - Any step on Windows: HIP SDK paths, the preset, the MSVC/clang toolchain, linking, DLL
-  loading, running on the RX 9070 XT, the smoke check.
+  loading, running on the RX 9070 XT, the smoke check, and the router's worker start, stop
+  (CTRL_BREAK, then termination after 10 seconds) and job-object cleanup.
 - A HIP compile of any kind. The AMD package repository is not reachable from the container,
   and the distribution's ROCm (5.7) is older than the 6.1 minimum `ggml-hip` requires.
 - The Adrenalin driver version: AMD's compatibility page could not be fetched.
