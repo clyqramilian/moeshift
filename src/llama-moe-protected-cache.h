@@ -95,6 +95,24 @@ struct les_protected_cache {
     void reconcile(const std::vector<int32_t> & ids) {
         for (size_t i = 0; i < group.size(); ++i) if (ids[i] == -1) group[i] = 0;
     }
+    // Admits slots filled without miss() (LLAMA_MOE_PREWARM), which would otherwise belong to no
+    // group: never evicted, while the few remaining slots cycle until all are pinned. They were
+    // published in preference order, so ages rise with rank: the best fill the protected group,
+    // the rest the recent group. Each starts with a frequency from its rank, 1 for the best down
+    // to 1/n, below one routed use, so the profile breaks ties until actual demand takes over.
+    void adopt(const std::vector<int32_t> & ids, const std::vector<uint64_t> & ages) {
+        reconcile(ids);
+        std::vector<int> slots;
+        for (size_t i = 0; i < group.size(); ++i) if (ids[i] >= 0 && !group[i]) slots.push_back(int(i));
+        std::sort(slots.begin(), slots.end(), [&](int a, int b) { return ages[a] < ages[b]; });
+        const int protected_limit = int(group.size()) - recent_limit;
+        for (size_t rank = 0; rank < slots.size(); ++rank) {
+            const int slot = slots[rank];
+            group[slot] = count(2) < protected_limit ? 2 : 1;
+            float & f = frequency[ids[slot]];
+            f = std::max(f, float(slots.size() - rank) / float(slots.size()));
+        }
+    }
     int count(uint8_t which) const { return std::count(group.begin(), group.end(), which); }
     int victim(uint8_t which, const std::vector<int32_t> & ids,
                const std::vector<uint64_t> & ages, const std::vector<uint8_t> & requested,

@@ -1356,6 +1356,9 @@ install_timing start_demand(
                         n_pub++;
                     }
                 }
+                if (st.protected_cache.enabled()) {
+                    st.protected_cache.adopt(st.slot_to_expert, st.slot_age);
+                }
             };
             if ((int) il == cur_layer) {
                 pub_all();
@@ -1464,6 +1467,7 @@ install_timing start_demand(
     /// 数据本身还在（decode 段与 prefill 段物理分离），只是切换时映射表被清了 ——
     /// 所以这里纯整数操作、不读盘。`cur_layer` 的锁已由调用方持有（同 prewarm_windows）。
     void publish_prewarm_placed(int cur_layer) {
+        std::set<int32_t> touched;
         for (const auto & p : prewarm_placed) {
             if (p.layer < 0 || p.layer >= (int) layers.size()) {
                 continue;
@@ -1484,6 +1488,7 @@ install_timing start_demand(
                     st.slot_to_expert[(size_t) p.slot] = p.expert;
                     st.expert_to_slot[(size_t) p.expert] = p.slot;
                     st.slot_age[(size_t) p.slot] = ++st.age;
+                    touched.insert(p.layer);
                 }
             };
             if ((int) p.layer == cur_layer) {
@@ -1491,6 +1496,19 @@ install_timing start_demand(
             } else {
                 std::lock_guard<std::mutex> lk(st.mutex);
                 do_pub();
+            }
+        }
+        // The phase switch reset the protected groups; admit the republished slots again.
+        for (int32_t il : touched) {
+            auto & st = layers[(size_t) il];
+            if (!st.protected_cache.enabled()) {
+                continue;
+            }
+            if (il == cur_layer) {
+                st.protected_cache.adopt(st.slot_to_expert, st.slot_age);
+            } else {
+                std::lock_guard<std::mutex> lk(st.mutex);
+                st.protected_cache.adopt(st.slot_to_expert, st.slot_age);
             }
         }
     }

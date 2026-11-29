@@ -107,6 +107,53 @@ static void test_demand_lrfu() {
     for (float f : cache.frequency) assert(f == 0);
 }
 
+// LLAMA_MOE_PREWARM fills a window outside miss(); without adopt() those slots belong to no group
+// and the remaining slots run out once the current token pins them.
+static void test_prewarm_adopt() {
+    les_protected_cache cache;
+    cache.configure(15, 21, 32);
+    std::vector<int32_t> ids(21, -1), slots(32, -1);
+    std::vector<uint64_t> ages(21, 0);
+    uint64_t age = 0;
+    for (int rank = 0; rank < 18; ++rank) { // window minus the 3 prefetch slots, hottest first
+        const int slot = 17 - rank;          // slot order must not matter, only publication order
+        ids[slot] = rank;
+        slots[rank] = slot;
+        ages[slot] = ++age;
+    }
+    cache.reset(std::vector<int32_t>(21, -1));
+    cache.adopt(ids, ages);
+    assert(cache.count(2) == 6 && cache.count(1) == 12);
+    for (int rank = 0; rank < 18; ++rank) assert(cache.group[slots[rank]] == (rank < 6 ? 2 : 1));
+    assert(cache.frequency[0] == 1 && cache.frequency[17] > 0 && cache.frequency[17] < cache.frequency[16]);
+    cache.adopt(ids, ages); // idempotent
+    assert(cache.count(2) == 6 && cache.count(1) == 12);
+
+    std::mt19937 random(7);
+    for (int step = 0; step < 500; ++step) {
+        std::set<int> used;
+        while (used.size() < 4) used.insert(random() % 32);
+        std::vector<uint8_t> requested(32, 0);
+        for (int expert : used) requested[expert] = 1;
+        cache.begin_step(requested);
+        for (int expert : used) {
+            int slot = slots[expert];
+            if (slot >= 0) {
+                cache.hit(slot, ids, ages, requested, {});
+            } else {
+                slot = cache.miss(ids, ages, requested, {});
+                assert(slot >= 0);
+                if (ids[slot] >= 0) slots[ids[slot]] = -1;
+                ids[slot] = expert;
+                slots[expert] = slot;
+            }
+            ages[slot] = ++age;
+        }
+        assert(cache.count(1) <= 15 && cache.count(2) <= 6);
+        for (size_t i = 0; i < ids.size(); ++i) assert((ids[i] >= 0) == (cache.group[i] != 0));
+    }
+}
+
 // LLAMA_MOE_VRAM_EXPERT_MIB: parsing and the protected-slot fit used by the tensor loader.
 static void test_vram_budget() {
     assert(les_parse_vram_expert_mib(nullptr) == 0);
@@ -167,6 +214,8 @@ int main() {
     }
     for (int slots : {1, 23, 32, 64}) test_capacity(slots);
     test_demand_lrfu();
+    test_prewarm_adopt();
     test_vram_budget();
-    std::cout << "Protected cache invariants passed at 1, 23, 32 and 64 slots; demand LRFU accounting and phase change passed; VRAM budget fit passed\n";
+    std::cout << "Protected cache invariants passed at 1, 23, 32 and 64 slots; demand LRFU accounting and phase change passed; "
+                 "prewarm adoption passed; VRAM budget fit passed\n";
 }
