@@ -358,6 +358,21 @@ def check_arch(arch: str, bin_dir: Path, tmp: Path, generator) -> list[str]:
                     {**STREAMING, **FORCE, "LLAMA_MOE_PREWARM": str(table), "LLAMA_MOE_RAM_CACHE_MIB": mib},
                     r"prewarm: VRAM windows \d+, RAM tier 0 of \d+ ids beyond them \(no room" if mib == "0"
                     else r"prewarm: VRAM windows \d+, RAM tier [1-9]\d* of \d+ ids beyond them \(read")
+        # Per-layer VRAM split by the table's use counts, at a partial budget and with room for every slot.
+        split = {**STREAMING, **FORCE, "LLAMA_MOE_PREWARM": str(table), "LLAMA_MOE_VRAM_LAYER_SPLIT": "1",
+                 "LLAMA_MOE_RAM_CACHE_MIB": "1"}
+        compare("forced upload, per-layer VRAM split", {**split, "LLAMA_MOE_VRAM_EXPERT_MIB": "budget"},
+                r"LLAMA_MOE_VRAM_LAYER_SPLIT: protected slots per (?:layer|visit) min \d+, median \d+, max \d+ "
+                r"\(uniform [1-9]\d*\) .* predicted decode hit share [\d.]+% \(uniform [\d.]+%\)")
+        compare("forced upload, per-layer VRAM split at the limit", {**split, "LLAMA_MOE_VRAM_EXPERT_MIB": "100000"},
+                r"LLAMA_MOE_VRAM_LAYER_SPLIT: protected slots per (?:layer|visit) .* predicted decode hit share "
+                r"([\d.]+)% \(uniform \1%\)")
+        # A table without counts (older hotness.py) keeps the uniform count.
+        old_table = fixture.dir / "prewarm-ids.txt"
+        old_table.write_text(re.sub(r" uses=\d+ counts=[\d,]+", "", table.read_text()))
+        compare("forced upload, per-layer VRAM split, table without counts",
+                {**split, "LLAMA_MOE_PREWARM": str(old_table), "LLAMA_MOE_VRAM_EXPERT_MIB": "budget"},
+                r"LLAMA_MOE_VRAM_LAYER_SPLIT: no use counts in .*; [1-9]\d* protected slots per window")
 
     # One worker process, three requests: A, B, A.
     # LLAMA_KV_GROW as the worker sets it for expert streaming.
@@ -370,7 +385,10 @@ def check_arch(arch: str, bin_dir: Path, tmp: Path, generator) -> list[str]:
         worker_cases += [("worker, forced upload, RAM tier 64 MiB", {**STREAMING, **FORCE, "LLAMA_MOE_RAM_CACHE_MIB": "64"}),
                          ("worker, forced upload, RAM tier 0 MiB", {**STREAMING, **FORCE, "LLAMA_MOE_RAM_CACHE_MIB": "0"}),
                          ("worker, forced upload, prewarm", {**STREAMING, **FORCE, "LLAMA_MOE_RAM_CACHE_MIB": "1",
-                                                            "LLAMA_MOE_PREWARM": str(table)})]
+                                                            "LLAMA_MOE_PREWARM": str(table)}),
+                         ("worker, forced upload, per-layer VRAM split",
+                          {**STREAMING, **FORCE, "LLAMA_MOE_RAM_CACHE_MIB": "64", "LLAMA_MOE_PREWARM": str(table),
+                           "LLAMA_MOE_VRAM_LAYER_SPLIT": "1", "LLAMA_MOE_VRAM_EXPERT_MIB": "budget"})]
     for name, env in worker_cases:
         env = resolve(fixture, env)
         try:

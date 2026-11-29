@@ -127,6 +127,53 @@ Dense weights, KV cache and compute buffers are not part of the budget. Starting
 
 Raise the budget while Task Manager's dedicated GPU memory stays below about 14 GB.
 
+### Per-layer split of the budget by usage
+
+Expert popularity differs by layer: some layers route most tokens to a few experts, others spread
+them evenly. `LLAMA_MOE_VRAM_LAYER_SPLIT: 1` (model `env`, `0`/`1`, default `0`) divides the same
+`LLAMA_MOE_VRAM_EXPERT_MIB` budget between the decode windows by the use counts in the
+`LLAMA_MOE_PREWARM` table (`tools/moe/hotness.py` writes them, see [warm start](#warm-start-from-a-usage-profile)),
+instead of giving every window the same protected count.
+
+- **Model.** A window of `w` slots is assumed to hold its layer's `w` most used experts in the
+  profile; the expected decode hit share is the profile's uses of those experts over all uses. The
+  recent group (15 slots per layer, 15 per visit on Inkling) counts as held. This is a static
+  estimate: LRU and LRFU keep what decode actually uses, not the profile's ranking.
+- **Allocation** (`les_split_protected_slots`, `src/llama-moe-protected-cache.h`). Every window
+  starts at its minimum; then one protected slot at a time goes to the window whose next-ranked
+  expert has the highest use share per byte of slot (Qwen's mixed quantizations make some layers'
+  slots cheaper), as long as the byte count of the actual layout fits the budget. The byte count is
+  the one the uniform fit uses (`layout_windows`, `slot_bytes`: prefill bank, every decode window,
+  shared Inkling windows, rounding to whole slots). A window whose next slot does not fit takes no
+  more. With equal slot costs this maximises the expected hits (gains fall with rank); with unequal
+  costs it is within one slot's gain of the maximum. Ties go to the window with fewer slots, so
+  budget left after every positive gain is spread evenly. Bounds per window: 0 to the per-layer
+  limit `min(prefill bank, experts, 1024) - 15`.
+- **What varies.** Only the protected group. Every window keeps 12 decode + 3 prefetch recent
+  slots, so the protected cache's requirements (window 12, depth 3) still hold; the runtime already
+  takes each window's width from its tensor (`window_width`) and configures the protected group as
+  width minus 15. `LLAMA_MOE_LAYER_WINDOWS` layers stay outside the protected cache, as before.
+- **Inkling.** Visits to one looped block share a window only when every visit has protected slots
+  (`layout_windows`), so the unit is the shared window with at least one protected slot per visit;
+  its count is spread over the visits and its profile is the visits' counts merged. Capped windows
+  gain nothing beyond the cap.
+- **Profile gaps.** Uses of ids that `--top` dropped are spread evenly over the unlisted experts.
+  A layer without counts (`-` line) gets the mean uses of the profiled layers, spread evenly over
+  its experts.
+- **Fallbacks.** Without counts in the table (one written by an older `hotness.py`), without a
+  table, or when the shared windows' minimum does not fit, the uniform count applies with a log line
+  that says why. Ignored on Metal, like the budget.
+- **Log** (one line per load, after the uniform line):
+  `apply_layer_split: LLAMA_MOE_VRAM_LAYER_SPLIT: protected slots per layer min A, median B, max C
+  (uniform U) over N layers, expert slots M MiB; predicted decode hit share X% (uniform Y%) from FILE`.
+  At the phase switch `protected-cache: ... protected=A..C (sum S, per-layer split)` confirms what the
+  runtime configured. Both percentages come from the same profile, so a profile recorded on the
+  prompts being measured overstates both.
+
+The split is a separate key rather than switching on whenever the table has counts: the current
+`hotness.py` always writes counts, so a regenerated table would otherwise change the tiered run
+(section 7b of the runbook) silently.
+
 On a discrete GPU the adaptive phase switch keeps the whole allocation; it
 only resets the slot maps (VRAM pages cannot be released per range the way
 Metal does). The memory saving that `moe-decode-bank` gives on the Mac does
@@ -273,6 +320,19 @@ writes a table for `LLAMA_MOE_PREWARM=<path>` (existing): one line per layer, mo
 first, `-` for a layer without records. Routing does not depend on the hardware, so the dump can
 come from the Mac or the PC.
 
+Each line's comment carries the use counts, for the [per-layer split](#per-layer-split-of-the-budget-by-usage):
+
+```text
+3,17,5  # L0 uses=400 counts=120,80,40
+```
+
+`counts` belong to the listed ids, `uses` is all routed uses of the layer (more than the sum when
+`--top` dropped ids). The counts sit in the comment so that builds without them read the same ids:
+their parser stops at `#`. An `id:count` token form was rejected because those builds skip the `:`
+and read the count as one more expert id. The parser (`src/llama-moe-prewarm-table.h`) is shared
+by the prewarm and the split; it reads whole lines (the previous 16 KiB line buffer would split a
+counted line of a 1024-expert layer). A table without counts still works for the prewarm.
+
 1. Set `"LLAMA_MOE_SWEEP": "sweep.txt"`, run representative prompts, stop the server.
 2. `python tools/moe/hotness.py sweep.txt --out prewarm.txt` (prints 50/80/95% coverage per layer).
 3. Set `"LLAMA_MOE_PREWARM": "prewarm.txt"` and remove the sweep key.
@@ -338,6 +398,7 @@ All in the model's `env` object (the existing tuning mechanism):
 | `LLAMA_MOE_RAM_CACHE_MIB` | **New.** RAM tier size in MiB; `0` = staging minimum only. Ignored on Metal. |
 | `LLAMA_MOE_IO_THREADS` | Existing (default 4, 1–64). Parallel expert reads per layer; now accepted in the JSON config. |
 | `LLAMA_MOE_VRAM_EXPERT_MIB` | **New.** Budget in MiB for all expert slots in VRAM; sets the protected count. `0` = off. Ignored on Metal. |
+| `LLAMA_MOE_VRAM_LAYER_SPLIT` | **New.** `1` divides that budget between layers by the prewarm table's use counts; `0` (default) = the same count everywhere. Needs `LLAMA_MOE_VRAM_EXPERT_MIB` and `LLAMA_MOE_PREWARM`. Ignored on Metal. |
 | `LLAMA_MOE_PREWARM`, `LLAMA_MOE_SWEEP` | Existing, now accepted in the JSON config (paths relative to it). Prewarm overflow fills the RAM tier on discrete GPUs. |
 
 ## 4. Architectures
@@ -370,6 +431,14 @@ messages):
 - mingw-w64 (GCC 13) syntax check of the new and changed files with
   `GGML_USE_HIP` defined.
 
+- Per-layer split: `test-les-protected-cache` checks the allocator against brute force (3,000
+  random cases of up to three windows: equal slot costs reach the maximum, unequal ones stay within
+  one slot's gain), the profile gains and the hit share against hand-computed values, and the
+  table parser (counts, older tables, malformed counts, out-of-range ids);
+  `tests/test-moeshift-hotness.py` the counts `hotness.py` writes; the router checks for the key;
+  `tests/test-moeshift-e2e.py` (forced upload) a partial budget, the limit (predicted share equal to
+  uniform), a table without counts and a worker with three requests, all with output identical to
+  plain loading, on the three tiny models.
 - VRAM budget, RAM tier policy and prewarm (later commits): the budget fit
   against brute force (`test-les-protected-cache`); the pageable tier with
   pinned staging, LRFU eviction against directly computed decayed scores,
@@ -401,7 +470,9 @@ the sector-aligned read path of unbuffered Windows handles (on Linux
 staging (the CPU copy backend has no pinned memory, so the log says
 "pageable, pinning failed"); prefetch hits (random synthetic weights make
 the predictions miss); `hipHostMalloc` behavior for multi-GB allocations on
-Windows; throughput.
+Windows; throughput; the per-layer split with a real profile (whether the
+predicted hit share tracks the measured one; on the tiny models the profile
+comes from the same prompt, so it fits them unrealistically well).
 
 ## Risks to watch on real hardware
 

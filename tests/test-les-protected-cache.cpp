@@ -1,5 +1,10 @@
 #include "../src/llama-moe-protected-cache.h"
+#include "../src/llama-moe-prewarm-table.h"
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <functional>
 #include <iostream>
 #include <random>
 #include <set>
@@ -202,6 +207,131 @@ static void test_vram_budget() {
     assert(fit.at_maximum && fit.bytes == inkling(113));
 }
 
+// LLAMA_MOE_VRAM_LAYER_SPLIT: the usage-profile gains, checked by hand, and the allocator against brute force.
+static void test_layer_split() {
+    const auto near = [](double a, double b) { return std::fabs(a - b) < 1e-12; };
+    // Two windows with 2 recent slots each, 6 experts, 200 uses in all.
+    // A is concentrated (50, 30 | 10, 6, 4), B is flat (20 x 5); the sixth expert of each is unused.
+    double base = 0;
+    const les_split_unit a = les_split_unit_from_profile({50, 30, 10, 6, 4}, 100, 200, 6, 2, 6, 0, 4, 1, base);
+    const les_split_unit b = les_split_unit_from_profile({20, 20, 20, 20, 20}, 100, 200, 6, 2, 6, 0, 4, 1, base);
+    assert(near(base, (50 + 30 + 20 + 20) / 200.0));         // the recent slots hold the top two
+    assert(a.gain.size() == 4 && near(a.gain[0], 0.05) && near(a.gain[1], 0.03) && near(a.gain[2], 0.02) && a.gain[3] == 0);
+    assert(b.gain.size() == 4 && near(b.gain[0], 0.1) && near(b.gain[1], 0.1) && near(b.gain[2], 0.1) && b.gain[3] == 0);
+    // Room for two more slots: both go to the flat window, 0.6 + 0.2 = 80% instead of 75% split evenly.
+    const auto linear = [](size_t fixed, std::vector<size_t> costs) {
+        return [fixed, costs](const std::vector<int> & slots) {
+            size_t bytes = fixed;
+            for (size_t u = 0; u < slots.size(); ++u) bytes += costs[u] * size_t(slots[u]);
+            return bytes;
+        };
+    };
+    std::vector<int> slots = les_split_protected_slots({a, b}, 1000 + 2 * 10, linear(1000, {10, 10}));
+    assert((slots == std::vector<int>{0, 2}) && near(base + les_split_gain({a, b}, slots), 0.8));
+    assert(near(base + les_split_gain({a, b}, {1, 1}), 0.75));
+    // Five slots: B's three useful ones, then A's two best (0.05, 0.03); the zero gains come last.
+    slots = les_split_protected_slots({a, b}, 1000 + 5 * 10, linear(1000, {10, 10}));
+    assert((slots == std::vector<int>{2, 3}) && near(base + les_split_gain({a, b}, slots), 0.98));
+    // Budget left after every positive gain: ties go to the window with fewer slots.
+    slots = les_split_protected_slots({a, b}, 1000 + 7 * 10, linear(1000, {10, 10}));
+    assert((slots == std::vector<int>{4, 3}));
+    assert(les_split_protected_slots({a, b}, 999, linear(1000, {10, 10})).empty()); // minimum does not fit
+    // Gain per byte: B's slots cost three times as much, so A's 0.05 (0.005/byte) beats B's 0.1 (0.0033/byte),
+    // and B's 0.1 beats A's next 0.03 (0.003/byte).
+    les_split_unit a10 = a, b30 = b;
+    a10.cost = 10;
+    b30.cost = 30;
+    slots = les_split_protected_slots({a10, b30}, 1000 + 40, linear(1000, {10, 30}));
+    assert((slots == std::vector<int>{1, 1}) && near(les_split_gain({a10, b30}, slots), 0.15));
+    // 30 bytes: after A's first slot B no longer fits, so A takes its next two (0.05 + 0.03 + 0.02).
+    slots = les_split_protected_slots({a10, b30}, 1000 + 30, linear(1000, {10, 30}));
+    assert((slots == std::vector<int>{3, 0}) && near(les_split_gain({a10, b30}, slots), 0.10));
+    // --top dropped ids: the 30 uses of the 4 unlisted experts are spread evenly (7.5 each).
+    base = 0;
+    const les_split_unit c = les_split_unit_from_profile({40, 30}, 100, 100, 6, 1, 6, 0, 5, 1, base);
+    assert(near(base, 0.4) && near(c.gain[0], 0.3) && near(c.gain[1], 0.075) && near(c.gain[4], 0.075));
+    // No counts: every expert gets uses / n_expert; the window cap ends the gains; the minimum holds.
+    base = 0;
+    const les_split_unit d = les_split_unit_from_profile({}, 60, 120, 6, 2, 4, 1, 3, 1, base);
+    assert(near(base, 2 * 10 / 120.0) && d.minimum == 1 && d.maximum == 3);
+    assert(near(d.gain[0], 10 / 120.0) && near(d.gain[1], 10 / 120.0) && d.gain[2] == 0);
+
+    // Brute force over small cases: equal costs reach the maximum, unequal ones are within one slot's gain.
+    std::mt19937 random(3);
+    for (int trial = 0; trial < 3000; ++trial) {
+        const int n = 1 + int(random() % 3);
+        const bool equal = trial % 2 == 0;
+        std::vector<les_split_unit> units(n);
+        std::vector<size_t> costs(n);
+        double largest = 0;
+        for (int u = 0; u < n; ++u) {
+            units[u].minimum = int(random() % 2);
+            units[u].maximum = units[u].minimum + int(random() % 5);
+            for (int k = 0; k < units[u].maximum; ++k) units[u].gain.push_back(double(random() % 6));
+            std::sort(units[u].gain.begin(), units[u].gain.end(), std::greater<double>());
+            costs[u] = equal ? 7 : 3 + random() % 9;
+            units[u].cost = double(costs[u]);
+            for (double g : units[u].gain) largest = std::max(largest, g);
+        }
+        const auto bytes_for = linear(100, costs);
+        const size_t budget = 100 + random() % 60;
+        const std::vector<int> got = les_split_protected_slots(units, budget, bytes_for);
+        double best = -1;
+        std::vector<int> trial_slots(n);
+        std::function<void(int)> search = [&](int u) {
+            if (u == n) {
+                if (bytes_for(trial_slots) <= budget) best = std::max(best, les_split_gain(units, trial_slots));
+                return;
+            }
+            for (int s = units[u].minimum; s <= units[u].maximum; ++s) { trial_slots[u] = s; search(u + 1); }
+        };
+        search(0);
+        if (best < 0) { assert(got.empty()); continue; }
+        assert(int(got.size()) == n && bytes_for(got) <= budget);
+        for (int u = 0; u < n; ++u) assert(got[u] >= units[u].minimum && got[u] <= units[u].maximum);
+        const double value = les_split_gain(units, got);
+        assert(value <= best + 1e-9);
+        assert(equal ? value >= best - 1e-9 : value >= best - largest - 1e-9);
+    }
+
+    // The prewarm table: counts in the comment, older tables and malformed counts.
+    les_prewarm_layer line;
+    assert(les_parse_prewarm_line("3,17,5  # L0 uses=400 counts=120,80,40", 32, line));
+    assert((line.ids == std::vector<int32_t>{3, 17, 5}) && (line.counts == std::vector<uint64_t>{120, 80, 40}) && line.uses == 400);
+    assert(les_parse_prewarm_line("3,17,5 # L0 uses=400 counts=120,80,40\r", 10, line)); // 17 is out of range
+    assert((line.ids == std::vector<int32_t>{3, 5}) && (line.counts == std::vector<uint64_t>{120, 40}) && line.uses == 400);
+    assert(les_parse_prewarm_line("1 2\t3, 4  # L2", 32, line) && line.ids.size() == 4 && line.counts.empty() && line.uses == 0);
+    assert(les_parse_prewarm_line("1,2 # counts=3,4", 32, line) && line.uses == 7);
+    assert(les_parse_prewarm_line("1,2 # uses=1 counts=3,4", 32, line) && line.uses == 7);
+    for (const char * bad : {"1,2 # counts=3", "1,2 # counts=3,4,5", "1,2 # counts=3,x", "1,2 # counts="}) {
+        assert(les_parse_prewarm_line(bad, 32, line) && line.ids.size() == 2 && line.counts.empty());
+    }
+    assert(les_parse_prewarm_line("-  # L1", 32, line) && line.ids.empty() && line.counts.empty());
+    assert(!les_parse_prewarm_line("# comment", 32, line) && !les_parse_prewarm_line("   ", 32, line) &&
+           !les_parse_prewarm_line("", 32, line));
+    const auto path = std::filesystem::temp_directory_path() / "test-les-prewarm-table.txt";
+    {
+        FILE * out = std::fopen(path.string().c_str(), "wb");
+        assert(out);
+        std::fputs("# header\n\n4,1  # L0 uses=9 counts=5,4\r\n-  # L1\n7\n8\n", out);
+        std::fclose(out);
+    }
+    std::vector<les_prewarm_layer> table;
+    assert(les_read_prewarm_table(path.string().c_str(), 3, 32, table) && table.size() == 3);
+    assert((table[0].counts == std::vector<uint64_t>{5, 4}) && table[1].ids.empty() && (table[2].ids == std::vector<int32_t>{7}));
+    std::filesystem::remove(path);
+    assert(!les_read_prewarm_table(path.string().c_str(), 3, 32, table));
+
+    assert(!les_parse_switch(nullptr, "X") && !les_parse_switch("", "X") && !les_parse_switch("0", "X"));
+    assert(les_parse_switch("1", "X"));
+    for (const char * invalid : {"2", "01", "yes", "-1", "1 "}) {
+        bool rejected = false;
+        try { (void) les_parse_switch(invalid, "X"); }
+        catch (const std::invalid_argument &) { rejected = true; }
+        assert(rejected);
+    }
+}
+
 int main() {
     assert(les_parse_protected_slots(nullptr, 497) == 24);
     assert(les_parse_protected_slots("0", 497) == 0);
@@ -216,6 +346,7 @@ int main() {
     test_demand_lrfu();
     test_prewarm_adopt();
     test_vram_budget();
+    test_layer_split();
     std::cout << "Protected cache invariants passed at 1, 23, 32 and 64 slots; demand LRFU accounting and phase change passed; "
-                 "prewarm adoption passed; VRAM budget fit passed\n";
+                 "prewarm adoption passed; VRAM budget fit passed; per-layer split and prewarm table passed\n";
 }

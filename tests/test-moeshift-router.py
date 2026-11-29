@@ -363,6 +363,26 @@ class RouterTest(RouterFixture):
         self.restart()
         self.assertEqual(self.infer("a")["env"]["LLAMA_MOE_VRAM_EXPERT_MIB"], "0")
 
+    def test_vram_layer_split(self):
+        self.stop()
+        (self.root / "hot.txt").write_text("1,2  # L0 uses=5 counts=3,2\n")
+        self.config["models"]["a"]["env"].update(LLAMA_MOE_DECODE_WINDOW=12, LLAMA_MOE_VRAM_EXPERT_MIB=10240,
+                                                 LLAMA_MOE_PREWARM="hot.txt", LLAMA_MOE_VRAM_LAYER_SPLIT=1)
+        self.restart()
+        self.assertEqual(self.infer("a")["env"]["LLAMA_MOE_VRAM_LAYER_SPLIT"], "1")
+        self.stop()
+        env = self.config["models"]["a"]["env"]
+        for value in ("2", "yes", "-1", "01"):
+            with self.subTest(value=value):
+                self.rejected(dict(env, LLAMA_MOE_VRAM_LAYER_SPLIT=value), b"LLAMA_MOE_VRAM_LAYER_SPLIT must be 0 or 1")
+        # The split divides the VRAM budget by the profile's use counts: it needs both.
+        message = b"LLAMA_MOE_VRAM_LAYER_SPLIT requires LLAMA_MOE_VRAM_EXPERT_MIB and a LLAMA_MOE_PREWARM table"
+        self.rejected(dict(env, LLAMA_MOE_VRAM_EXPERT_MIB=0), message)
+        self.rejected({k: v for k, v in env.items() if k != "LLAMA_MOE_PREWARM"}, message)
+        self.config["models"]["a"]["env"].update(LLAMA_MOE_VRAM_LAYER_SPLIT=0, LLAMA_MOE_VRAM_EXPERT_MIB=0)
+        self.restart()
+        self.assertEqual(self.infer("a")["env"]["LLAMA_MOE_VRAM_LAYER_SPLIT"], "0")
+
     def test_expert_files_resolve_relative_to_config(self):
         self.stop()
         (self.root / "profiles").mkdir()

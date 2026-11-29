@@ -105,6 +105,8 @@ configuration for 16 GB VRAM and 32 GB RAM with every key explained. Differences
 - `env.LLAMA_MOE_VRAM_EXPERT_MIB` sizes the expert slots in VRAM to a budget instead of
   `LLAMA_MOE_PROTECTED_SLOTS`; `env.LLAMA_MOE_PREWARM` warms the slots and the RAM tier from a
   usage profile (see [warm start](#warm-start-from-a-usage-profile)). Both are off by default.
+  `env.LLAMA_MOE_VRAM_LAYER_SPLIT: 1` divides the budget between layers by the profile's use
+  counts (off by default).
 - Tiered setting for 16 GB VRAM and 32 GB RAM, after the conservative baseline works:
   `LLAMA_MOE_VRAM_EXPERT_MIB: 9000` (keep dedicated GPU memory under about 14.5 GB),
   `LLAMA_MOE_RAM_CACHE_MIB: 16384` with `cache-ram: 2048` (lower the tier in steps of 4096 if
@@ -124,7 +126,9 @@ the hardware, so a profile recorded on a Mac serves a Windows PC with the same G
    line per generated token and layer, so remove the key afterwards.
 2. Convert: `python tools/moe/hotness.py sweep.txt [more dumps ...] --out prewarm.txt`. It prints,
    per layer, how many experts cover 50%, 80% and 95% of uses. `--top N` keeps the N most used
-   experts per layer.
+   experts per layer. Each line's comment carries the use counts
+   (`3,17,5  # L0 uses=400 counts=120,80,40`) for `LLAMA_MOE_VRAM_LAYER_SPLIT`; builds without
+   that key ignore them, and the prewarm reads only the ids.
 3. Use: replace the sweep key with `"LLAMA_MOE_PREWARM": "prewarm.txt"`.
 
 Relative paths resolve against the configuration file. Each time generation starts, the first
@@ -208,6 +212,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `env.LLAMA_MOE_IO_THREADS` | `4`; parallel expert reads per layer (1–64). Raise it only if the storage serves more concurrent reads. |
 | `env.LLAMA_MOE_RAM_CACHE_MIB` | `0`. Discrete GPUs (HIP/CUDA) only; ignored on Metal. Host RAM tier for experts evicted from VRAM: a hit skips the SSD read. It keeps the experts decode needed most often and most recently; prompt processing does not displace them. `0` keeps only the minimum staging area (about 0.1 GB). The tier is pageable memory; only a small upload staging area (about 0.03 GB) is pinned. Leave room for the system; on a 32 GB PC start with `8192`. See [HIP expert slots](../docs/les/hip-expert-slots.md). |
 | `env.LLAMA_MOE_VRAM_EXPERT_MIB` | `0` (off). Discrete GPUs (HIP/CUDA) only; ignored on Metal with a log line. Integer `0..1048576` MiB for all expert slots in VRAM (prefill bank + every decode window). Sets the protected slots per layer to the largest count that fits and overrides `LLAMA_MOE_PROTECTED_SLOTS`; requires the same decode window 12 and prefetch depth 3. Clamped to `min(prefill bank, experts, 1024) - 15` slots. Dense weights, KV cache and compute buffers need VRAM too; a warning names this key when less than 1 GiB stays free. See [HIP expert slots](../docs/les/hip-expert-slots.md#vram-budget-for-expert-slots). |
+| `env.LLAMA_MOE_VRAM_LAYER_SPLIT` | `0` (off). Discrete GPUs (HIP/CUDA) only; ignored on Metal. `1` divides the `LLAMA_MOE_VRAM_EXPERT_MIB` budget between layers by the use counts in the `LLAMA_MOE_PREWARM` table (requires both keys): a layer whose decode uses concentrate on few experts gets fewer protected slots than one that spreads them, so the same VRAM is expected to give more decode hits. Every layer keeps its 15 recent slots. The load log gives the minimum, median and maximum protected count and the predicted decode hit share against the uniform count. A table without counts (written by an older `hotness.py`) keeps the uniform count. See [HIP expert slots](../docs/les/hip-expert-slots.md#per-layer-split-of-the-budget-by-usage). |
 | `env.LLAMA_MOE_PREWARM` | Unset (off). Path of a prewarm table written by `tools/moe/hotness.py` (one line per layer, most used experts first); must exist. Loads those experts at the start of each generation; on discrete GPUs the overflow also fills the RAM tier once. See [warm start](#warm-start-from-a-usage-profile). |
 | `env.LLAMA_MOE_SWEEP` | Unset (off). Path of a routing dump to write (one line per generated token and layer); its directory must exist. For recording a usage profile only. |
 | `env.LLAMA_MOE_DECODE_HANDOFF` | Unset (`0`). **Experimental.** `1` synchronizes the per-layer Metal/CPU decode handoff with Metal events instead of draining the GPU queue; `2` also polls for the GPU signal, which shortens GPU idle time per layer but keeps one CPU core busy during generation. Measured on Flash Next (M6): `2` about +2.8% generation, `1` no gain. See [decode handoff](../docs/les/decode-handoff.md). |

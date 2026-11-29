@@ -103,6 +103,19 @@ class HotnessTest(unittest.TestCase):
         # A model with fewer layers reads only its own lines.
         self.assertEqual(parse_prewarm(out.read_text(), 1), [[1, 2]])
 
+    def test_table_carries_use_counts_in_comments(self):
+        # LLAMA_MOE_VRAM_LAYER_SPLIT reads these (les_parse_prewarm_line); the ids before '#' are unchanged.
+        out = self.root / "prewarm.txt"
+        self.assertEqual(self.run_main(self.a, self.b, "--out", out)[0], 0)
+        lines = [line for line in out.read_text().splitlines() if not line.startswith("#")]
+        self.assertEqual(lines, ["1,2,3,5,4,6,7,8  # L0 uses=16 counts=4,3,3,2,1,1,1,1",
+                                 "-  # L1",
+                                 "7,8,9  # L2 uses=6 counts=3,2,1"])
+        # --top keeps all uses, so the dropped ids' share stays known.
+        self.assertEqual(self.run_main(self.a, self.b, "--out", out, "--top", "2")[0], 0)
+        lines = [line for line in out.read_text().splitlines() if not line.startswith("#")]
+        self.assertEqual(lines[0], "1,2  # L0 uses=16 counts=4,3")
+
     def test_summary_only_and_errors(self):
         code, stdout, stderr = self.run_main(self.a)
         self.assertEqual(code, 0)

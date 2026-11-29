@@ -412,7 +412,7 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         "LLAMA_MOE_PREFETCH_READ", "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
         "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET",
         "LLAMA_MOE_DECODE_HANDOFF", "LLAMA_MOE_IO_THREADS", "LLAMA_MOE_RAM_CACHE_MIB",
-        "LLAMA_MOE_VRAM_EXPERT_MIB", "LLAMA_MOE_PREWARM", "LLAMA_MOE_SWEEP"};
+        "LLAMA_MOE_VRAM_EXPERT_MIB", "LLAMA_MOE_PREWARM", "LLAMA_MOE_SWEEP", "LLAMA_MOE_VRAM_LAYER_SPLIT"};
     for (const auto & entry : models.items()) {
         scalar(entry.key());
         check_keys(entry.value(), {"args", "env"});
@@ -479,7 +479,18 @@ void validate_config(const json & config, const std::filesystem::path & base, st
             const auto handoff = scalar(env.at("LLAMA_MOE_DECODE_HANDOFF"));
             require(handoff == "0" || handoff == "1" || handoff == "2", "LLAMA_MOE_DECODE_HANDOFF must be 0, 1 or 2");
         }
+        for (const auto * key : {"LLAMA_MOE_VRAM_LAYER_SPLIT"}) {
+            if (env.contains(key)) {
+                const auto value = scalar(env.at(key));
+                require(value == "0" || value == "1", std::string(key) + " must be 0 or 1");
+            }
+        }
         const auto nonzero = [&](const char * key) { return env.contains(key) && scalar(env.at(key)) != "0"; };
+        if (nonzero("LLAMA_MOE_VRAM_LAYER_SPLIT")) {
+            require(nonzero("LLAMA_MOE_VRAM_EXPERT_MIB") && env.contains("LLAMA_MOE_PREWARM"),
+                    "LLAMA_MOE_VRAM_LAYER_SPLIT requires LLAMA_MOE_VRAM_EXPERT_MIB and a LLAMA_MOE_PREWARM table "
+                    "with use counts");
+        }
         if (nonzero("LLAMA_MOE_PROTECTED_SLOTS") || nonzero("LLAMA_MOE_VRAM_EXPERT_MIB")) {
             require(env.contains("LLAMA_MOE_DECODE_WINDOW") && scalar(env.at("LLAMA_MOE_DECODE_WINDOW")) == "12" &&
                     env.contains("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH") && scalar(env.at("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH")) == "3" &&

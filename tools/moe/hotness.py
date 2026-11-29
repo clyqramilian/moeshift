@@ -13,6 +13,10 @@ comments and malformed lines are skipped; a line without its ` P:` field was cut
 Output: one line per layer, starting at layer 0, with the expert ids that layer used, most used
 first (ties: lower id first). A layer without decode records gets `-`, which keeps the line
 numbering (the runtime skips empty and comment lines). `--top N` keeps the N most used ids per layer.
+The line's comment carries the use counts: `3,17,5  # L0 uses=400 counts=120,80,40`, with `uses`
+the layer's routed uses including ids dropped by --top. LLAMA_MOE_VRAM_LAYER_SPLIT divides the VRAM
+budget between layers by these counts; the prewarm itself and builds without the split read only the
+ids before the `#`.
 
 The summary lists, per layer, how many experts cover 50%, 80% and 95% of that layer's uses.
 """
@@ -65,10 +69,15 @@ def coverage(counter: Counter, share: float) -> int:
 def prewarm_table(counts: dict[int, Counter], top: int | None, layers: int | None) -> str:
     n_layers = layers if layers is not None else (max(counts) + 1 if counts else 0)
     lines = ["# LLAMA_MOE_PREWARM table from tools/moe/hotness.py: one line per layer from 0,",
-             "# expert ids most used first; '-' marks a layer without records."]
+             "# expert ids most used first; '-' marks a layer without records; uses/counts: routed uses."]
     for layer in range(n_layers):
         ids = ranked(counts[layer])[:top] if layer in counts else []
-        lines.append((",".join(map(str, ids)) if ids else "-") + f"  # L{layer}")
+        if not ids:
+            lines.append(f"-  # L{layer}")
+            continue
+        uses = sum(counts[layer].values())
+        lines.append(",".join(map(str, ids)) + f"  # L{layer} uses={uses} counts=" +
+                     ",".join(str(counts[layer][expert]) for expert in ids))
     return "\n".join(lines) + "\n"
 
 

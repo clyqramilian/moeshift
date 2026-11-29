@@ -1,6 +1,7 @@
 #include "llama-moe-slot.h"
 #include "../ggml/src/ggml-metal/ggml-metal-impl.h"
 #include "llama-moe-protected-cache.h"
+#include "llama-moe-prewarm-table.h"
 
 #include "ggml-backend.h"
 #include "llama-impl.h"
@@ -2572,43 +2573,17 @@ install_timing start_demand(
         if (!path || !*path) {
             return;
         }
-        FILE * fp = std::fopen(path, "r");
-        if (!fp) {
+        std::vector<les_prewarm_layer> lines;
+        if (!les_read_prewarm_table(path, layers.size(), n_expert, lines)) {
             moe_log("prewarm: 打不开表文件 %s", path);
             return;
         }
         prewarm_table.assign(layers.size(), {});
-        char buf[16384];
-        int li = 0;
+        const int li = (int) lines.size();
         int total = 0;
-        while (li < (int) layers.size() && std::fgets(buf, sizeof(buf), fp)) {
-            const char * p = buf;
-            while (*p == ' ' || *p == '\t') {
-                ++p;
-            }
-            if (*p == '#' || *p == '\n' || *p == '\r' || *p == '\0') {
-                continue;   // 注释 / 空行不占层号
-            }
-            std::vector<int32_t> ids;
-            while (*p) {
-                while (*p == ' ' || *p == '\t' || *p == ',') {
-                    ++p;
-                }
-                if (!*p || *p == '\n' || *p == '\r' || *p == '#') {
-                    break;
-                }
-                char * end = nullptr;
-                const long v = std::strtol(p, &end, 10);
-                if (end == p) {
-                    ++p;
-                    continue;
-                }
-                if (v >= 0 && v < n_expert) {
-                    ids.push_back((int32_t) v);
-                }
-                p = end;
-            }
-            const int32_t owner = layers[li].decode_owner;
+        for (int il = 0; il < li; ++il) {
+            std::vector<int32_t> & ids = lines[(size_t) il].ids;
+            const int32_t owner = layers[il].decode_owner;
             if (owner >= 0) {
                 auto & group = prewarm_table[owner];
                 for (int32_t e : ids) {
@@ -2619,11 +2594,9 @@ install_timing start_demand(
                 }
             } else {
                 total += (int) ids.size();
-                prewarm_table[li] = std::move(ids);
+                prewarm_table[il] = std::move(ids);
             }
-            li++;
         }
-        std::fclose(fp);
         prewarm_enabled = total > 0 && decode_window > 0;
         moe_log("prewarm: 表 %s -> %d 层 / %d 个专家, decode_window=%d, enabled=%s",
                 path, li, total, (int) decode_window, prewarm_enabled ? "on" : "off");
@@ -2881,11 +2854,16 @@ void llama_moe_slot_runtime::set_adaptive_phase(bool decode) {
         size_t extra_bytes = 0;
         int protected_layers = 0;
         int protected_slots = 0;
+        int fewest = INT32_MAX, most = 0;
+        int64_t protected_total = 0;
         int widest = 0;
         for (const auto & state : pimpl->layers) {
             if (!state.protected_cache.enabled()) continue;
             ++protected_layers;
             protected_slots = state.window_width - state.protected_cache.recent_limit;
+            fewest = std::min(fewest, protected_slots);
+            most = std::max(most, protected_slots);
+            protected_total += protected_slots;
             widest = std::max(widest, state.window_width);
             for (const auto & binding : state.dec_bindings)
                 extra_bytes += size_t(protected_slots) * binding.entry->bytes_per_expert;
@@ -2893,6 +2871,11 @@ void llama_moe_slot_runtime::set_adaptive_phase(bool decode) {
         if (pimpl->decode_aliases) {
             moe_log("protected-cache: windows=%d max_total=%d policy=demand-lrfu half_life=32 visits extra_bytes=%zu",
                 protected_layers, widest, extra_bytes);
+        } else if (protected_layers && fewest != most) {
+            // LLAMA_MOE_VRAM_LAYER_SPLIT: protected counts differ per layer.
+            moe_log("protected-cache: layers=%d recent=15 protected=%d..%d (sum %lld, per-layer split) policy=demand-lrfu "
+                "half_life=32 extra_bytes=%zu", protected_layers, fewest, most, (long long) protected_total,
+                extra_bytes);
         } else if (protected_layers) moe_log("protected-cache: layers=%d recent=15 protected=%d total=%d policy=demand-lrfu half_life=32 extra_bytes=%zu (%.4f MB/slot across layers)",
             protected_layers, protected_slots, 15 + protected_slots,
             extra_bytes, extra_bytes / (double) protected_slots / 1e6);

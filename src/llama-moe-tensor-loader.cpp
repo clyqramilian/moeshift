@@ -2,8 +2,11 @@
 #include "llama-model-loader.h"
 #include "llama-moe-experts.h"
 #include "llama-moe-expert-upload.h"
+#include "llama-moe-prewarm-table.h"
 #include "llama-impl.h"
 #include <algorithm>
+#include <functional>
+#include <unordered_map>
 
 llama_moe_tensor_loader::llama_moe_tensor_loader(llama_model_base & model, llama_model_loader & ml,
         std::vector<llama_layer> * visits) :
@@ -135,7 +138,11 @@ size_t llama_moe_tensor_loader::slot_bytes() const {
 // windows fit the budget (docs/les/hip-expert-slots.md). Only for slots in device memory.
 void llama_moe_tensor_loader::apply_vram_budget() {
     const size_t mib = les_parse_vram_expert_mib(std::getenv("LLAMA_MOE_VRAM_EXPERT_MIB"));
+    const bool split = les_parse_switch(std::getenv("LLAMA_MOE_VRAM_LAYER_SPLIT"), "LLAMA_MOE_VRAM_LAYER_SPLIT");
     if (mib == 0) {
+        if (split) {
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_VRAM_LAYER_SPLIT is ignored without LLAMA_MOE_VRAM_EXPERT_MIB\n", __func__);
+        }
         return;
     }
 #ifdef GGML_USE_METAL
@@ -183,7 +190,135 @@ void llama_moe_tensor_loader::apply_vram_budget() {
         LLAMA_LOG_INFO("%s: LLAMA_MOE_VRAM_EXPERT_MIB=%zu: %d protected slots per window (overrides "
                        "LLAMA_MOE_PROTECTED_SLOTS), expert slots %.0f MiB\n", __func__, mib, fit.slots, fit_mib);
     }
+    if (split && !fit.below_minimum) {
+        apply_layer_split(mib << 20, fit.slots);
+    }
 #endif
+}
+
+// LLAMA_MOE_VRAM_LAYER_SPLIT: the same budget, divided between the decode windows by the usage
+// counts in the LLAMA_MOE_PREWARM table (docs/les/hip-expert-slots.md). Each window gets the
+// protected count that maximises the expected decode hits; `uniform` is the count of the uniform
+// fit, which stays in place when the table has no counts or the split does not apply.
+void llama_moe_tensor_loader::apply_layer_split(size_t budget, int uniform) {
+    const char * path = std::getenv("LLAMA_MOE_PREWARM");
+    const int n_layer = int(model.hparams.n_layer);
+    const int n_expert = int(model.hparams.n_expert);
+    std::vector<les_prewarm_layer> table;
+    const auto keep_uniform = [&](const std::string & reason) {
+        protected_split.clear();
+        LLAMA_LOG_INFO("%s: LLAMA_MOE_VRAM_LAYER_SPLIT: %s; %d protected slots per window\n", __func__,
+                       reason.c_str(), uniform);
+    };
+    if (!path || !*path) {
+        return keep_uniform("no LLAMA_MOE_PREWARM table");
+    }
+    if (!les_read_prewarm_table(path, size_t(n_layer), n_expert, table)) {
+        return keep_uniform(std::string("cannot read ") + path);
+    }
+
+    // One unit per decode window. Inkling visits to one block share a window when every visit has
+    // protected slots (layout_windows), so each visit keeps at least one.
+    bool shared = model.arch == LLM_ARCH_INKLING2_LOOP && dec_enabled &&
+        std::all_of(layer_c.begin(), layer_c.end(), [](int32_t width) { return width == 12; });
+    for (int il = 0; il < n_layer; ++il) shared = shared && protected_cache_on(il);
+    std::vector<std::vector<int>> members;
+    {
+        std::unordered_map<int, size_t> unit_of_block;
+        for (int il = 0; il < n_layer; ++il) {
+            if (!protected_cache_on(il)) continue;
+            const auto found = shared ? unit_of_block.find(model.moe_physical_layer(il)) : unit_of_block.end();
+            if (found != unit_of_block.end()) {
+                members[found->second].push_back(il);
+                continue;
+            }
+            if (shared) unit_of_block[model.moe_physical_layer(il)] = members.size();
+            members.push_back({ il });
+        }
+    }
+    if (members.empty()) {
+        return keep_uniform("no layer has a protected group");
+    }
+    // Profile per unit: merged counts, most used first, and all uses. Units without counts get the
+    // mean uses of the profiled visits (spread evenly over the experts by les_split_unit_from_profile).
+    std::vector<std::vector<uint64_t>> ranked(members.size());
+    std::vector<double> uses(members.size(), 0.0);
+    std::vector<bool> profiled(members.size(), true);
+    double profiled_uses = 0;
+    size_t profiled_visits = 0;
+    for (size_t u = 0; u < members.size(); ++u) {
+        std::unordered_map<int32_t, uint64_t> merged;
+        for (int il : members[u]) {
+            if (size_t(il) >= table.size() || table[il].counts.empty()) {
+                profiled[u] = false;
+                break;
+            }
+            for (size_t i = 0; i < table[il].ids.size(); ++i) merged[table[il].ids[i]] += table[il].counts[i];
+            uses[u] += double(table[il].uses);
+        }
+        if (!profiled[u]) {
+            uses[u] = 0;
+            continue;
+        }
+        for (const auto & item : merged) ranked[u].push_back(item.second);
+        std::sort(ranked[u].begin(), ranked[u].end(), std::greater<uint64_t>());
+        profiled_uses += uses[u];
+        profiled_visits += members[u].size();
+    }
+    if (profiled_visits == 0 || profiled_uses <= 0) {
+        return keep_uniform(std::string("no use counts in ") + path + " (write it with the current tools/moe/hotness.py)");
+    }
+    double total_uses = 0;
+    for (size_t u = 0; u < members.size(); ++u) {
+        if (!profiled[u]) uses[u] = profiled_uses / double(profiled_visits) * double(members[u].size());
+        total_uses += uses[u];
+    }
+
+    const int cap = int(std::min<int64_t>({prefill_cap, model.hparams.n_expert, 1024}));
+    std::vector<les_split_unit> units;
+    double base_hits = 0;
+    for (size_t u = 0; u < members.size(); ++u) {
+        const int visits = int(members[u].size());
+        const int recent = 15 * visits;
+        double cost = 0;
+        for (int fi = 0; fi < 4; ++fi) {
+            if (const auto * e = model.moe_experts_entry(family_name(fi, members[u].front()).c_str())) {
+                cost += double(e->bytes_per_expert);
+            }
+        }
+        units.push_back(les_split_unit_from_profile(ranked[u], uses[u], total_uses, n_expert, recent, cap,
+            shared ? visits : 0, std::min(visits * protected_maximum(), cap - recent), cost, base_hits));
+    }
+    // A unit's count is spread over its visits; the first visits take the remainder.
+    const auto assign = [&](const std::vector<int> & slots) {
+        protected_split.assign(n_layer, 0);
+        for (size_t u = 0; u < members.size(); ++u) {
+            const int visits = int(members[u].size());
+            for (int v = 0; v < visits; ++v) protected_split[members[u][v]] = slots[u] / visits + (v < slots[u] % visits);
+        }
+    };
+    const std::vector<int> slots = les_split_protected_slots(units, budget, [&](const std::vector<int> & trial) {
+        assign(trial);
+        layout_windows();
+        return slot_bytes();
+    });
+    if (slots.empty()) {
+        return keep_uniform("the minimum of one protected slot per shared window exceeds the budget");
+    }
+    assign(slots);
+    layout_windows();
+    const double bytes_mib = slot_bytes() / 1024.0 / 1024.0;
+    std::vector<int> uniform_slots(members.size());
+    for (size_t u = 0; u < members.size(); ++u) uniform_slots[u] = int(members[u].size()) * uniform;
+    std::vector<int> per_layer;
+    for (const auto & unit : members) for (int il : unit) per_layer.push_back(protected_split[il]);
+    std::sort(per_layer.begin(), per_layer.end());
+    LLAMA_LOG_INFO("%s: LLAMA_MOE_VRAM_LAYER_SPLIT: protected slots per %s min %d, median %d, max %d (uniform %d) "
+                   "over %zu %s, expert slots %.0f MiB; predicted decode hit share %.1f%% (uniform %.1f%%) from %s\n",
+                   __func__, shared ? "visit" : "layer", per_layer.front(), per_layer[per_layer.size() / 2],
+                   per_layer.back(), uniform, per_layer.size(), shared ? "visits" : "layers", bytes_mib,
+                   100.0 * (base_hits + les_split_gain(units, slots)),
+                   100.0 * (base_hits + les_split_gain(units, uniform_slots)), path);
 }
 
 ggml_tensor * llama_moe_tensor_loader::create(const LLM_TN_IMPL & tensor_name,
