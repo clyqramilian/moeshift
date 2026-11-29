@@ -89,6 +89,8 @@ The `loop-cache` line gives the number of Inkling decode windows and visits.
 - Policy: `src/llama-moe-protected-cache.h`.
 - Demand, prefetch and phase integration: `src/llama-moe-slot.cpp`.
 - Policy checks: `tests/test-les-protected-cache.cpp`.
+- Offline replay of recorded routing against this and other policies:
+  [expert cache study](expert-cache-study.md).
 
 ```sh
 cmake --build build --target test-les-protected-cache -j 8

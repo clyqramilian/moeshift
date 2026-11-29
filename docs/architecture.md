@@ -343,4 +343,5 @@ runtime topics are covered in [adaptive prefill](les/adaptive-prefill.md),
 [protected decode cache](les/protected-decode-cache.md), and
 [GPU keepalive](les/gpu-keepalive.md). The experimental, opt-in
 [decode handoff](les/decode-handoff.md) overlaps the per-layer Metal/CPU
-synchronization in decode.
+synchronization in decode. The [expert cache study](les/expert-cache-study.md)
+records decode routing traces and replays them against cache and prefetch policies.
