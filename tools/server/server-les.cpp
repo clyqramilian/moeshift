@@ -18,7 +18,15 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#ifdef _WIN32
+#include <io.h>
+#define isatty _isatty
+#define STDIN_FILENO 0
+#define STDOUT_FILENO 1
+static int setenv(const char * name, const char * value, int) { return _putenv_s(name, value); }
+#else
 #include <unistd.h>
+#endif
 #include <iostream>
 #include <filesystem>
 #ifdef __APPLE__
@@ -27,6 +35,10 @@
 #include <thread>
 
 // The router owns the worker, including its Metal queues, even after SIGKILL.
+#ifdef _WIN32
+// The router does not run on Windows yet; a worker started by hand has no parent to watch.
+class worker_parent_guard { public: worker_parent_guard() {} };
+#else
 class worker_parent_guard {
     std::atomic<bool> stopped{false};
     std::thread watcher;
@@ -45,6 +57,7 @@ public:
         watcher.join();
     }
 };
+#endif
 
 static volatile std::sig_atomic_t stop_requested = 0;
 
@@ -87,7 +100,7 @@ int main(int argc, char ** argv) {
 
             bool repair = false;
             if (!user_file || std::filesystem::exists(std::filesystem::symlink_status(config))) {
-                const int result = run_les_router(config.c_str(), stop_requested, argc - first, argv + first);
+                const int result = run_les_router(config.string().c_str(), stop_requested, argc - first, argv + first);
                 if (result != invalid_router_config) return result;
                 if (!user_file) {
                     std::cerr << "Correct " << config << " and run moeshift again.\n";
