@@ -250,13 +250,41 @@ struct les_worker {
             require(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)),
                     "Cannot configure the worker job object");
         }
-        STARTUPINFOA startup{};
-        startup.cb = sizeof(startup);
+        // The worker writes its log to the router's stdout and stderr. Only the standard handles
+        // are inherited; the router's listening socket must not leak into the worker.
+        STARTUPINFOEXA startup{};
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        startup.StartupInfo.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+        startup.StartupInfo.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        std::vector<HANDLE> inherited;
+        for (const HANDLE handle : {startup.StartupInfo.hStdInput, startup.StartupInfo.hStdOutput,
+                                    startup.StartupInfo.hStdError}) {
+            if (handle && handle != INVALID_HANDLE_VALUE &&
+                    std::find(inherited.begin(), inherited.end(), handle) == inherited.end() &&
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+                inherited.push_back(handle);
+            }
+        }
+        SIZE_T attributes_size = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attributes_size);
+        std::vector<char> attributes(attributes_size);
+        startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
+        require(InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &attributes_size),
+                "Cannot prepare the worker start attributes");
+        const bool inherit = !inherited.empty() &&
+            UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(),
+                                      inherited.size() * sizeof(HANDLE), nullptr, nullptr);
         PROCESS_INFORMATION info{};
-        // Start suspended so the worker is in the job before it runs; inherit no handles (sockets).
-        if (!CreateProcessA(binary.c_str(), command_line.data(), nullptr, nullptr, FALSE,
-                            CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP, block.data(), nullptr, &startup, &info)) {
-            throw std::runtime_error("Cannot start worker: Windows error " + std::to_string(GetLastError()));
+        // Start suspended so the worker is in the job before it runs.
+        const bool started = CreateProcessA(binary.c_str(), command_line.data(), nullptr, nullptr, inherit,
+                CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT, block.data(), nullptr,
+                &startup.StartupInfo, &info);
+        const auto start_error = GetLastError();
+        DeleteProcThreadAttributeList(startup.lpAttributeList);
+        if (!started) {
+            throw std::runtime_error("Cannot start worker: Windows error " + std::to_string(start_error));
         }
         if (!AssignProcessToJobObject(job, info.hProcess)) {
             const auto code = GetLastError();
