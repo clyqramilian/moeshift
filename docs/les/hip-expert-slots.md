@@ -1,0 +1,262 @@
+# Expert slots in VRAM on HIP (Windows port)
+
+> **Status: implemented, untested on GPU hardware.** Verified only in a Linux
+> container without a GPU (see [Verification](#verification)). Nothing here
+> has run on Windows, on an AMD GPU or with a real model. The macOS/Metal path
+> is unchanged.
+
+Target: Windows 11, Radeon RX 9070 XT (RDNA4, `gfx1201`, 16 GB VRAM), 32 GB
+DDR5, PCIe 4.0 NVMe, HIP SDK 7.2. The same code is meant to work for CUDA on
+NVIDIA, because `src/` only uses ggml backend interfaces.
+
+## 1. How the current (Metal) design works
+
+All three SSD architectures (`qwen35moe`, `qwen4exp`, `inkling2_loop`) use the
+same runtime, `llama_moe_slot_runtime` in `src/llama-moe-slot.cpp`.
+
+- **Slot tensors.** Each routed expert tensor (`gate`/`up`/`down` or
+  `gate_up`) is replaced by a *slot tensor* whose `ne[2]` is a number of slots,
+  not experts (`llama_moe_tensor_loader`, `src/llama-moe-tensor-loader.cpp`).
+  One physical base per family holds a **prefill bank** shared by all layers
+  (`moe-prefill-bank` slots) followed by one **decode window** per layer
+  (`LLAMA_MOE_DECODE_WINDOW` + 3 prefetch + `LLAMA_MOE_PROTECTED_SLOTS`).
+  Inkling loop visits to the same block share one window.
+- **Slot map.** A CPU custom op (`ggml_map_custom1/2` → `map_custom` →
+  `process()`) sits between the router top-k and the expert matmuls. It reads
+  the routed expert IDs, looks them up in the per-layer `expert_to_slot` /
+  `slot_to_expert` tables, assigns slots to misses (LRU in the recent group,
+  LRFU-scored protected group, see [protected decode cache](protected-decode-cache.md)),
+  reads the misses from the prepared expert files and writes slot IDs. The
+  expert matmuls (`MUL_MAT_ID`) then index the slot tensors with slot IDs.
+  The router stays authoritative: the slot map never changes which experts
+  run, only where their weights are.
+- **Reads.** `read_experts_directv` `preadv`s one packed expert span
+  (all families, contiguous in the file) straight into the slot tensors'
+  `tensor->data`. This only works because Metal buffers are host-visible on
+  Apple Silicon (unified memory); the runtime refuses non-host slots.
+- **Prefetch.** In decode, the next layer's router is evaluated on the current
+  hidden state (`lookahead_pred`). A worker (`lookahead_expert_prefetch`)
+  claims slots in the *next* layer's window (`kSlotPending`), reads them while
+  the GPU computes the current layer and publishes them under the layer mutex.
+  `process()` of the next layer first waits for that worker (`take`).
+- **Metal resident/missing execution.** In one-token decode the graph builds
+  each expert matmul twice, a RESIDENT and a MISSING phase
+  (`GGML_MOE_PHASE_PARAM`), and marks the slot-map op
+  (`GGML_MOE_SLOT_MARKER`). `process()` returns misses as negative slot IDs and
+  starts their reads on a thread (`start_demand`, `les_io_begin`); Metal runs
+  resident experts immediately and waits on a shared event
+  (`les_io_encode_wait`) before the missing ones.
+  `LLAMA_MOE_DECODE_HANDOFF` optionally replaces the queue drain around the
+  CPU op with Metal events ([decode handoff](decode-handoff.md)).
+- **Phases.** The worker sets `LLAMA_LES_DECODE_BANK`; switching between
+  prefill and decode clears the slot maps and, on Metal, releases or restores
+  the physical pages of the prefill bank (`ggml_backend_metal_buffer_active_ranges`).
+  Parking (`park_expert_memory`) and the prefill read pipeline are
+  macOS-only as well.
+
+## 2. What changes on a discrete GPU
+
+Only the **backing store and the upload path** change. Slot assignment, the
+LRU/LRFU policy, prefetch prediction, `kSlotPending`, the phases and the
+router are untouched.
+
+```text
+NVMe ──read──▶ RAM tier entry (pinned host) ──H2D copy (copy stream)──▶ slot in VRAM ──▶ MUL_MAT_ID
+                 ▲ hit: skip the read
+```
+
+### Slot tensors in VRAM
+
+`create_tensor_own_alloc` asks the device for an `alloc_only` buffer type,
+which only Metal implements. On HIP/CUDA it falls back to the layer's default
+buffer type, so the slot bases are ordinary VRAM buffers. Expert tensors that
+were stripped from the GGUF (`create_expert_tensor_from_manifest`) used to
+require `alloc_only`; they now fall back to the same device buffer type. With
+`no-mmap: true` (all presets) there is no file mapping to avoid.
+
+The VRAM budget is set by the existing configuration keys; there is no new
+slot-count knob:
+
+```text
+VRAM(experts) = prefill_bank x bytes_per_expert_layer                 (shared by all layers)
+              + n_layers x (decode_window + 3 + protected) x bytes_per_expert_layer
+```
+
+| Model (tested quant) | Expert bytes per layer | Prefill bank | Window 12+3+24 | Window 12+3+60 |
+|---|---:|---:|---:|---:|
+| Qwen3.6-35B-A3B UD Q6_K XL (40 layers) | 2.85 MB | 256 → 0.73 GB | 4.44 GB | 8.54 GB |
+| Qwen 3.8 Flash Next IQ3_XXS (48 layers) | 1.75 MB | 512 → 0.89 GB | 3.27 GB | 6.29 GB |
+
+Per-layer expert bytes are derived from the "extra memory per protected slot"
+figures in [protected decode cache](protected-decode-cache.md). Dense weights,
+KV cache and compute buffers also need VRAM, and they have not been measured
+on this card. Start with the preset (`LLAMA_MOE_PROTECTED_SLOTS: 24`) and raise
+it only while VRAM stays below about 14 GB in Task Manager; see
+[risks](#risks-to-watch-on-real-hardware).
+
+On a discrete GPU the adaptive phase switch keeps the whole allocation; it
+only resets the slot maps (VRAM pages cannot be released per range the way
+Metal does). The memory saving that `moe-decode-bank` gives on the Mac does
+therefore not apply.
+
+### RAM tier and staging (one structure)
+
+`les_host_tier` (`src/llama-moe-host-tier.h`) is a fixed pool of host
+entries, each large enough for one packed expert span of the widest layer.
+It is both the staging area for uploads and the RAM middle tier:
+
+- Key: (expert file, file offset). The key is per layer and expert; Inkling
+  loop visits that share a block share entries automatically.
+- `acquire` returns a pinned (referenced) entry. On a hit the bytes are
+  already there; on a miss the least recently used unreferenced entry is
+  evicted and the caller reads the expert into it, then `publish`es it.
+  A second thread asking for an expert that is being read waits for it
+  instead of reading it twice. A failed read `abandon`s the entry.
+- After the upload the caller `release`s the entry; it stays cached.
+- Memory comes from the device's host buffer type
+  (`ggml_backend_dev_host_buffer_type`, `hipHostMalloc` on HIP). If pinning
+  fails, ggml falls back to pageable memory; uploads still work, more slowly.
+
+Policy is plain LRU by design: it is a second-chance tier behind the existing
+VRAM policy, not a new caching policy.
+
+Size: `LLAMA_MOE_RAM_CACHE_MIB` in the model's `env` object. It is
+rounded down to whole entries and raised to a minimum that covers concurrent
+reads (`4 x LLAMA_MOE_IO_THREADS + 16` entries, ~0.1 GB). The Mac ignores it.
+
+**32 GB budget.** Windows and background apps ~5–6 GB; the worker process,
+host copies during load, the context checkpoint (`ctx-checkpoints: 1`) and
+`cache-ram` (default 8192 MiB, which is a ceiling, not an allocation) need
+several more. A RAM tier of **8192 MiB** is a conservative start; 12288 MiB is
+the upper end if `cache-ram` is lowered to 2048–4096. Pinned memory is
+non-pageable: an oversized tier makes the whole machine swap. For Qwen3.6
+8 GiB holds ~2,900 expert spans (~28% of the 10,240 routed experts), for
+Flash Next ~4,800 (~20% of 24,576).
+
+### Upload path
+
+`les_expert_uploader` (`src/llama-moe-expert-upload.{h,cpp}`) owns the tier
+and a second backend instance on the slot device (`ggml_backend_dev_init`),
+which on HIP/CUDA has its own non-blocking stream: the **copy stream**.
+For each missing expert:
+
+1. `acquire` the tier entry; on a miss call the runtime's read function
+   (`readv_span` today; the platform I/O layer, `src/llama-pio.h`, later) and `publish`.
+2. Under a copy mutex: `ggml_backend_tensor_set_async` for every family
+   (`hipMemcpyAsync` H2D on the copy stream), then `ggml_backend_synchronize`.
+3. `release` the entry.
+
+All existing writers go through `read_experts_directv`, so the demand path,
+the prefetch worker and prewarm need no other change. `copy_from_loop_cache`
+(Inkling peer copy) is skipped on the device path: the shared RAM entry makes
+it a host-to-device copy anyway. The prefill read pipeline and parking stay
+macOS-only.
+
+Why synchronous per expert, not an event per upload:
+
+- **Correctness is by construction.** The upload completes before
+  `process()` returns or before the prefetch worker publishes the slot, which
+  are exactly the points where Metal's unified memory made the bytes visible.
+  The scheduler synchronizes the GPU before every CPU split (the slot-map op
+  is a CPU op), so a slot evicted in `process()` is never still being read.
+- **Overlap still happens where it matters.** Prefetch uploads run on the copy
+  stream while the compute stream executes the current layer.
+- The cost on the critical path is the H2D time of demand misses:
+  ~2.85 MB at ~20–25 GB/s ≈ 0.1–0.15 ms per Qwen3.6 expert (theoretical PCIe
+  4.0 x16, **not measured**), small next to the NVMe read of the same bytes
+  (~0.4 ms at 7 GB/s).
+
+Asynchronous demand uploads are deferred; see [follow-ups](#follow-ups).
+
+### Decode graph without the Metal gate (step 5)
+
+`llama_moe_slot_runtime::resident_missing_decode()` is true only when the
+decode slots are Metal buffers in a Metal build. Otherwise:
+
+- `build_moe_ffn` builds the ordinary single-phase expert matmuls (no
+  `GGML_MOE_SLOT_MARKER`, no `GGML_MOE_PHASE_PARAM`); slot IDs are always
+  non-negative.
+- `process()` installs misses synchronously (`install_pending`) instead of
+  `start_demand`, then arms the next layer's prefetch.
+- `LLAMA_MOE_DECODE_HANDOFF` has no eligible node and stays inactive.
+
+On Metal `resident_missing_decode()` is always true, so the graph and
+`process()` behave exactly as before.
+
+## 3. Configuration keys
+
+All in the model's `env` object (the existing tuning mechanism):
+
+| Key | Effect on HIP/CUDA |
+|---|---|
+| `LLAMA_MOE_DECODE_WINDOW`, `LLAMA_MOE_PROTECTED_SLOTS`, `args.moe-prefill-bank` | VRAM slot counts (see table above). Unchanged meaning. |
+| `LLAMA_MOE_RAM_CACHE_MIB` | **New.** RAM tier size in MiB; `0` = staging minimum only. Ignored on Metal. |
+| `LLAMA_MOE_IO_THREADS` | Existing (default 4, 1–64). Parallel expert reads per layer; now accepted in the JSON config. |
+
+## 4. Architectures
+
+- `qwen35moe`, `qwen4exp`: separate gate/up/down; both go through the slot map,
+  RAM tier and upload path; decode uses the single-phase graph on HIP.
+- `inkling2_loop`: fused `gate_up`, shared loop windows (`decode_owner`) and
+  loop peers. Upload is per family, so fused tensors need nothing special;
+  peers share RAM entries. Not tested on HIP either.
+
+## Verification
+
+Done in a Linux container without a GPU (exact commands in the commit
+messages):
+
+- Linux CPU build of `llama` and the tests.
+- `test-les-expert-upload`: writes a synthetic packed expert file, loads
+  experts through `les_expert_uploader` into CPU-backend slot tensors (hits,
+  misses, eviction, concurrent readers) and compares every slot byte with a
+  direct read of the file. Also unit-tests `les_host_tier`.
+- `test-les-protected-cache` still passes.
+- mingw-w64 (GCC 13) syntax check of the new and changed files with
+  `GGML_USE_HIP` defined.
+
+Not tested: anything on Windows, HIP, an AMD GPU or with a real model;
+`hipHostMalloc` behavior for multi-GB allocations on Windows; throughput.
+
+## Risks to watch on real hardware
+
+1. **VRAM over-commit.** Slot bases are allocated at load; if dense weights +
+   KV + compute buffers + slots exceed 16 GB, HIP may fail the allocation or
+   (on Windows) silently page to shared system memory, which is very slow.
+   Watch "Dedicated GPU memory" in Task Manager; lower
+   `LLAMA_MOE_PROTECTED_SLOTS` or `ctx-size` first.
+2. **Pinned allocation.** A multi-GB `hipHostMalloc` may fail (falls back to
+   pageable, slower uploads; log line `failed to allocate ... pinned memory`
+   at debug level) or take seconds at load.
+3. **Wrong output from a missed synchronization.** Symptom: plausible but
+   wrong text that changes between runs. Check with `LLAMA_MOE_RAM_CACHE_MIB: 0`
+   and `LLAMA_MOE_LOOKAHEAD_PREFETCH: 0`; if the output becomes stable, the
+   prefetch/upload ordering is at fault.
+4. **Upload stalls.** If decode is far slower than the NVMe read rate
+   suggests, compare `install` against `process` time with
+   `LLAMA_MOE_QUIET: 0`.
+5. **Prefill flushes the RAM tier.** A long prompt reads every expert of every
+   layer per microbatch, which cycles the LRU tier; the first decode steps
+   after a long prefill then miss the tier. Measure before adding a bypass.
+6. **Single-phase decode cost.** Without resident/missing overlap every miss
+   is on the critical path. Expect decode speed to depend strongly on the hit
+   rate (protected slots, RAM tier).
+
+## Follow-ups
+
+1. **Event-based demand uploads (deferred overlap work).** Enqueue demand
+   uploads without synchronizing, record a `ggml_backend_event` on the copy
+   backend, `ggml_backend_event_wait` the compute backend on it inside
+   `process()`, and release the tier entries once the event has completed.
+   This takes the H2D copy of demand misses off the CPU critical path. Do it
+   only if the `install` / `process` counters (`LLAMA_MOE_QUIET: 0`) show that
+   H2D time matters.
+2. **Two-phase decode on HIP.** The Metal resident/missing split (compute
+   resident experts while missing ones load) needs a CUDA/HIP `MUL_MAT_ID`
+   that skips negative IDs and a device-side wait. Larger change; only after
+   the single-phase path is correct and measured.
+3. **Unbuffered reads into the tier.** With the platform I/O layer
+   (`llama_pio_aligned_span`), read the sector-aligned superset straight into
+   the entry and return its `skip` as the lead; entries already reserve 4 KiB
+   of slack for this.
+4. **Prefill bypass for the RAM tier** if risk 5 shows up in measurements.
