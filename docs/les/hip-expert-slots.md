@@ -61,7 +61,7 @@ LRU/LRFU policy, prefetch prediction, `kSlotPending`, the phases and the
 router are untouched.
 
 ```text
-NVMe ──read──▶ RAM tier entry (pinned host) ──H2D copy (copy stream)──▶ slot in VRAM ──▶ MUL_MAT_ID
+NVMe ──read──▶ RAM tier entry (pageable) ──memcpy──▶ pinned staging ──H2D (copy stream)──▶ slot in VRAM ──▶ MUL_MAT_ID
                  ▲ hit: skip the read
 ```
 
@@ -132,23 +132,26 @@ only resets the slot maps (VRAM pages cannot be released per range the way
 Metal does). The memory saving that `moe-decode-bank` gives on the Mac does
 therefore not apply.
 
-### RAM tier and staging (one structure)
+### RAM tier and upload staging
 
 `les_host_tier` (`src/llama-moe-host-tier.h`) is a fixed pool of host
 entries, each large enough for one packed expert span of the widest layer.
-It is both the staging area for uploads and the RAM middle tier:
+It is the RAM middle tier; every NVMe read lands in one of its entries:
 
 - Key: (expert file, file offset). The key is per layer and expert; Inkling
   loop visits that share a block share entries automatically.
-- `acquire` returns a pinned (referenced) entry. On a hit the bytes are
+- `acquire` returns a referenced entry. On a hit the bytes are
   already there; on a miss the least recently used unreferenced entry is
   evicted and the caller reads the expert into it, then `publish`es it.
   A second thread asking for an expert that is being read waits for it
   instead of reading it twice. A failed read `abandon`s the entry.
 - After the upload the caller `release`s the entry; it stays cached.
-- Memory comes from the device's host buffer type
+- The tier is ordinary pageable memory (`llama_pio_alloc`, 4 KiB-aligned), so
+  it can hold many GiB without pinning them. A small separate pool of pinned
+  upload buffers (`2 x LLAMA_MOE_IO_THREADS + 2` spans, about 30 MB for
+  Qwen3.6 at 4 threads) comes from the device's host buffer type
   (`ggml_backend_dev_host_buffer_type`, `hipHostMalloc` on HIP). If pinning
-  fails, ggml falls back to pageable memory; uploads still work, more slowly.
+  fails, ggml falls back to pageable memory and the log says so.
 
 Policy is plain LRU by design: it is a second-chance tier behind the existing
 VRAM policy, not a new caching policy.
@@ -162,7 +165,8 @@ host copies during load, the context checkpoint (`ctx-checkpoints: 1`) and
 `cache-ram` (default 8192 MiB, which is a ceiling, not an allocation) need
 several more. A RAM tier of **8192 MiB** is a conservative start; 12288 MiB is
 the upper end if `cache-ram` is lowered to 2048–4096. Pinned memory is
-non-pageable: an oversized tier makes the whole machine swap. For Qwen3.6
+pageable, so Windows can trim it under memory pressure (a trimmed entry is read
+back from the page file, not from the expert files). For Qwen3.6
 8 GiB holds ~2,900 expert spans (~28% of the 10,240 routed experts), for
 Flash Next ~4,800 (~20% of 24,576).
 
@@ -180,9 +184,19 @@ For each missing expert:
    The span starts at the superset's `skip`; entries reserve 4 KiB of slack
    for it, and a superset that runs past the end of the file is accepted once
    the requested bytes have arrived.
-2. Under a copy mutex: `ggml_backend_tensor_set_async` for every family
+2. Take a free pinned staging buffer and `memcpy` the span into it (callers
+   do this in parallel).
+3. Under a copy mutex: `ggml_backend_tensor_set_async` for every family
    (`hipMemcpyAsync` H2D on the copy stream), then `ggml_backend_synchronize`.
-3. `release` the entry.
+4. Return the staging buffer and `release` the entry.
+
+Why a staging copy rather than `hipMemcpyAsync` straight from the pageable
+entry: from pageable memory the driver stages through its own pinned buffers
+and the call is synchronous with the host, with throughput that varies by
+driver. The explicit copy costs one `memcpy` per upload (about 0.2–0.3 ms for
+a 2.85 MB Qwen3.6 span, not measured), keeps the DMA at pinned speed, and
+gives each upload a buffer that can later carry an event, so the tier entry
+is free as soon as the `memcpy` is done ([follow-up 1](#follow-ups)).
 
 All existing writers go through `read_experts_directv`, so the demand path,
 the prefetch worker and prewarm need no other change. `copy_from_loop_cache`
@@ -300,10 +314,12 @@ Windows; throughput.
    KV + compute buffers + slots exceed 16 GB, HIP may fail the allocation or
    (on Windows) silently page to shared system memory, which is very slow.
    Watch "Dedicated GPU memory" in Task Manager; lower
-   `LLAMA_MOE_PROTECTED_SLOTS` or `ctx-size` first.
-2. **Pinned allocation.** A multi-GB `hipHostMalloc` may fail (falls back to
-   pageable, slower uploads; log line `failed to allocate ... pinned memory`
-   at debug level) or take seconds at load.
+   `LLAMA_MOE_VRAM_EXPERT_MIB` (or `LLAMA_MOE_PROTECTED_SLOTS`) or `ctx-size` first.
+2. **Pinned staging.** Only the small staging pool is pinned. If
+   `hipHostMalloc` fails it falls back to pageable memory (slower uploads; the
+   `device slots` log line says `pageable, pinning failed`). A large pageable
+   RAM tier can be trimmed by Windows under memory pressure; lower
+   `LLAMA_MOE_RAM_CACHE_MIB` if the page file grows during generation.
 3. **Wrong output from a missed synchronization.** Symptom: plausible but
    wrong text that changes between runs. Check with `LLAMA_MOE_RAM_CACHE_MIB: 0`
    and `LLAMA_MOE_LOOKAHEAD_PREFETCH: 0`; if the output becomes stable, the

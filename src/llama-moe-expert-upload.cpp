@@ -1,6 +1,8 @@
 #include "llama-moe-expert-upload.h"
+#include "llama-pio.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -15,8 +17,8 @@ bool les_expert_uploader::required(const ggml_tensor * tensor) {
 }
 
 les_expert_uploader::les_expert_uploader(ggml_backend_dev_t dev, size_t max_span, size_t ram_bytes,
-                                         size_t min_entries) : dev(dev) {
-    if (!dev || max_span == 0 || min_entries == 0) {
+                                         size_t min_entries, size_t staging_entries) : dev(dev) {
+    if (!dev || max_span == 0 || min_entries == 0 || staging_entries == 0) {
         throw std::invalid_argument("les_expert_uploader: invalid device or span");
     }
     // Room for an aligned superset of the span when reads bypass the OS cache.
@@ -29,19 +31,30 @@ les_expert_uploader::les_expert_uploader(ggml_backend_dev_t dev, size_t max_span
                                  ggml_backend_dev_name(dev));
     }
 
-    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
-    ggml_backend_buffer_type_t buft = host_buft ? host_buft : ggml_backend_cpu_buffer_type();
-    pool = ggml_backend_buft_alloc_buffer(buft, n_entries * entry_bytes + kAlign);
-    if (!pool) {
+    // Pinning many GiB starves the rest of the system, so only the staging buffers are pinned.
+    bulk = (uint8_t *) llama_pio_alloc(n_entries * entry_bytes, kAlign);
+    if (!bulk) {
         ggml_backend_free(copy);
         throw std::runtime_error("MoE RAM tier: failed to allocate " +
                                  std::to_string((n_entries * entry_bytes) >> 20) + " MiB");
     }
+    n_staging = staging_entries;
+    staging_stride = les_align_up(max_span, kAlign);
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+    ggml_backend_buffer_type_t buft = host_buft ? host_buft : ggml_backend_cpu_buffer_type();
+    staging = ggml_backend_buft_alloc_buffer(buft, n_staging * staging_stride + kAlign);
+    if (!staging) {
+        llama_pio_free(bulk);
+        ggml_backend_free(copy);
+        throw std::runtime_error("MoE RAM tier: failed to allocate the upload staging buffers");
+    }
     // The CUDA/HIP host buffer type falls back to pageable CPU memory when pinning fails.
-    host_pinned = host_buft != nullptr && ggml_backend_buffer_get_type(pool) == host_buft;
-    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(pool);
-    base = (uint8_t *) les_align_up((size_t) base, kAlign);
-    tier.init(base, entry_bytes, n_entries);
+    staging_pinned = host_buft != nullptr && ggml_backend_buffer_get_type(staging) == host_buft;
+    uint8_t * base = (uint8_t *) les_align_up((size_t) ggml_backend_buffer_get_base(staging), kAlign);
+    for (size_t i = 0; i < n_staging; ++i) {
+        staging_free.push_back(base + i * staging_stride);
+    }
+    tier.init(bulk, entry_bytes, n_entries);
 }
 
 les_expert_uploader::~les_expert_uploader() {
@@ -49,24 +62,44 @@ les_expert_uploader::~les_expert_uploader() {
         ggml_backend_synchronize(copy);
         ggml_backend_free(copy);
     }
-    if (pool) {
-        ggml_backend_buffer_free(pool);
+    if (staging) {
+        ggml_backend_buffer_free(staging);
     }
+    llama_pio_free(bulk);
 }
 
-void les_expert_uploader::upload(const uint8_t * span, const les_upload_family * families, int n_families,
-                                 int32_t slot) {
-    std::lock_guard<std::mutex> lock(copy_mutex);
-    size_t bytes = 0;
-    for (int i = 0; i < n_families; ++i) {
-        const les_upload_family & family = families[i];
-        ggml_backend_tensor_set_async(copy, family.tensor, span + family.span_offset,
-                                      (size_t) slot * family.bytes, family.bytes);
-        bytes += family.bytes;
+void les_expert_uploader::upload(const uint8_t * span, size_t span_bytes, const les_upload_family * families,
+                                 int n_families, int32_t slot) {
+    uint8_t * stage = nullptr;
+    {
+        std::unique_lock<std::mutex> lock(staging_mutex);
+        staging_cv.wait(lock, [&] { return !staging_free.empty(); });
+        stage = staging_free.back();
+        staging_free.pop_back();
     }
-    // Completed before the caller publishes the slot or returns slot IDs to the graph.
-    ggml_backend_synchronize(copy);
-    n_uploaded.fetch_add(bytes, std::memory_order_relaxed);
+    // Callers copy into their own staging buffers in parallel; the device copies are serialized.
+    std::memcpy(stage, span, span_bytes);
+    try {
+        std::lock_guard<std::mutex> lock(copy_mutex);
+        size_t bytes = 0;
+        for (int i = 0; i < n_families; ++i) {
+            const les_upload_family & family = families[i];
+            ggml_backend_tensor_set_async(copy, family.tensor, stage + family.span_offset,
+                                          (size_t) slot * family.bytes, family.bytes);
+            bytes += family.bytes;
+        }
+        // Completed before the caller publishes the slot or returns slot IDs to the graph.
+        ggml_backend_synchronize(copy);
+        n_uploaded.fetch_add(bytes, std::memory_order_relaxed);
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(staging_mutex);
+        staging_free.push_back(stage);
+        staging_cv.notify_one();
+        throw;
+    }
+    std::lock_guard<std::mutex> lock(staging_mutex);
+    staging_free.push_back(stage);
+    staging_cv.notify_one();
 }
 
 // Returns a referenced tier entry that holds the span, reading it on a miss.
@@ -102,7 +135,7 @@ bool les_expert_uploader::install(uint32_t file, uint64_t offset, size_t span,
     }
     const les_host_tier::ref entry = load(file, offset, span, read, true);
     try {
-        upload(entry.data + entry.lead, families, n_families, slot);
+        upload(entry.data + entry.lead, span, families, n_families, slot);
     } catch (...) {
         tier.release(entry.index);
         throw;

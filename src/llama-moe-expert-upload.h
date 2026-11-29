@@ -2,15 +2,21 @@
 
 // Expert uploads into slot tensors that the CPU cannot write directly (VRAM on HIP/CUDA).
 // See docs/les/hip-expert-slots.md. Metal slots are host-visible and never use this.
+//
+// The RAM tier is ordinary pageable memory, so it can be large. Each upload copies the span from
+// its tier entry into a small pinned staging buffer and sends that to the device on the copy
+// stream; the staging buffer can later carry an event for asynchronous uploads.
 
 #include "ggml-backend.h"
 #include "llama-moe-host-tier.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <vector>
 
 struct les_upload_family {
     ggml_tensor * tensor = nullptr; // slot tensor (may be a view of a shared base)
@@ -29,9 +35,11 @@ public:
     // True when the CPU cannot write `tensor` in place and uploads are required.
     static bool required(const ggml_tensor * tensor);
 
-    // `max_span`: largest packed expert span. `ram_bytes`: requested tier size; raised to
-    // `min_entries` entries when smaller.
-    les_expert_uploader(ggml_backend_dev_t dev, size_t max_span, size_t ram_bytes, size_t min_entries);
+    // `max_span`: largest packed expert span. `ram_bytes`: requested tier size (pageable); raised
+    // to `min_entries` entries when smaller. `staging_entries`: pinned upload buffers, one per
+    // concurrent uploader; more callers wait for a free one.
+    les_expert_uploader(ggml_backend_dev_t dev, size_t max_span, size_t ram_bytes, size_t min_entries,
+                        size_t staging_entries);
     ~les_expert_uploader();
 
     les_expert_uploader(const les_expert_uploader &) = delete;
@@ -53,19 +61,28 @@ public:
     size_t entries() const { return tier.capacity(); }
     size_t entry_bytes() const { return tier.entry_size(); }
     size_t pool_bytes() const { return tier.capacity() * tier.entry_size(); }
-    bool pinned() const { return host_pinned; }
+    size_t staging_entries() const { return n_staging; }
+    size_t staging_bytes() const { return n_staging * staging_stride; }
+    bool pinned() const { return staging_pinned; } // staging; the tier itself is pageable
     uint64_t tier_hits() const { return tier.hits(); }
     uint64_t tier_misses() const { return tier.misses(); }
     uint64_t uploaded_bytes() const { return n_uploaded.load(std::memory_order_relaxed); }
 
 private:
     les_host_tier::ref load(uint32_t file, uint64_t offset, size_t span, const read_fn & read, bool counted);
-    void upload(const uint8_t * span, const les_upload_family * families, int n_families, int32_t slot);
+    void upload(const uint8_t * span, size_t span_bytes, const les_upload_family * families, int n_families,
+                int32_t slot);
 
     ggml_backend_dev_t dev = nullptr;
-    ggml_backend_t copy = nullptr;            // second backend instance: its own stream on HIP/CUDA
-    ggml_backend_buffer_t pool = nullptr;     // tier memory
-    bool host_pinned = false;
+    ggml_backend_t copy = nullptr;              // second backend instance: its own stream on HIP/CUDA
+    uint8_t * bulk = nullptr;                   // tier memory, pageable, kAlign-aligned
+    ggml_backend_buffer_t staging = nullptr;    // pinned upload buffers (pageable if pinning fails)
+    size_t n_staging = 0;
+    size_t staging_stride = 0;
+    bool staging_pinned = false;
+    std::vector<uint8_t *> staging_free;
+    std::mutex staging_mutex;
+    std::condition_variable staging_cv;
     les_host_tier tier;
     std::mutex copy_mutex;
     std::atomic<uint64_t> n_uploaded{0};

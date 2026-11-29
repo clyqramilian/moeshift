@@ -1003,11 +1003,16 @@ install_timing start_demand(
         }
         // Every concurrent reader pins one entry: demand and prefetch helpers, plus slack.
         const size_t min_entries = 4 * (size_t) moe_ssd_io_threads() + 16;
-        uploader = std::make_unique<les_expert_uploader>(dev, max_span, ram_cache_bytes(), min_entries);
+        // One pinned staging buffer per concurrent uploader: demand readers, prefetch and prewarm helpers.
+        const size_t staging_entries = 2 * (size_t) moe_ssd_io_threads() + 2;
+        uploader = std::make_unique<les_expert_uploader>(dev, max_span, ram_cache_bytes(), min_entries, staging_entries);
         ram_min_entries = min_entries;
-        moe_log("device slots on %s: RAM tier %zu entries x %.2f MiB = %.0f MiB (%s), copy backend ready",
+        moe_log("device slots on %s: RAM tier %zu entries x %.2f MiB = %.0f MiB (pageable), "
+                "upload staging %zu x %.2f MiB (%s), copy backend ready",
                 ggml_backend_dev_name(dev), uploader->entries(), mib_of(uploader->entry_bytes()),
-                mib_of(uploader->pool_bytes()), uploader->pinned() ? "pinned" : "pageable");
+                mib_of(uploader->pool_bytes()), uploader->staging_entries(),
+                mib_of(uploader->staging_bytes() / uploader->staging_entries()),
+                uploader->pinned() ? "pinned" : "pageable, pinning failed");
     }
 
     // Reads [offset, offset + span) into a 4 KiB-aligned tier entry and returns where the span starts.

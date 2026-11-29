@@ -170,8 +170,9 @@ static void test_slot_map_upload() {
     assert(!les_expert_uploader::required(families[0].tensor)); // CPU slots are written in place normally
 
     // Small tier: forces hits and evictions while the slot map runs.
-    les_expert_uploader uploader(cpu, experts.span(), 0, 9);
+    les_expert_uploader uploader(cpu, experts.span(), 0, 9, 2);
     assert(uploader.entries() == 9);
+    assert(uploader.staging_entries() == 2 && uploader.staging_bytes() >= 2 * experts.span());
 
     les_protected_cache policy;
     policy.configure(15, n_slots, synthetic_experts::n_expert);
@@ -186,6 +187,7 @@ static void test_slot_map_upload() {
         uploader.install(0, offset, experts.span(), families, 3, slot,
             [&](uint8_t * entry, size_t capacity) {
                 assert(capacity >= experts.span() + les_expert_uploader::kAlign);
+                assert((uintptr_t) entry % les_expert_uploader::kAlign == 0); // unbuffered reads land here
                 return experts.read(offset, entry, experts.span(), capacity);
             });
     };
@@ -239,7 +241,8 @@ static void test_slot_map_upload() {
     std::cout << "slot map + RAM tier: " << installs << " installs, " << uploader.tier_hits() << " tier hits, "
               << uploader.tier_misses() << " reads\n";
 
-    // Concurrent installs (demand + prefetch threads) into distinct slots, overlapping experts.
+    // Concurrent installs (demand + prefetch threads) into distinct slots, overlapping experts;
+    // four threads share two staging buffers.
     std::vector<std::thread> threads;
     for (int t = 0; t < 4; ++t) {
         threads.emplace_back([&, t]() {
@@ -304,7 +307,7 @@ static void test_preload() {
     ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
     assert(buffer);
 
-    les_expert_uploader uploader(cpu, experts.span(), 0, 6);
+    les_expert_uploader uploader(cpu, experts.span(), 0, 6, 1);
     auto offset_of = [&](int32_t expert) { return synthetic_experts::base + (uint64_t) expert * experts.stride; };
     auto reader = [&](uint64_t offset) {
         return [&experts, offset](uint8_t * entry, size_t capacity) {
