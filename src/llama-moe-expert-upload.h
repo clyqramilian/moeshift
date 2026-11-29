@@ -47,15 +47,19 @@ public:
 
     // Places the expert span (`file`, `offset`, `span` bytes) into `slot` of every family.
     // Reads it with `read` unless the RAM tier holds it. Returns true when it was read.
+    // `vote` is the tier score it adds: 1 in decode, 0 in prompt processing (see les_host_tier).
     // The upload has completed when this returns. Thread-safe.
     bool install(uint32_t file, uint64_t offset, size_t span,
                  const les_upload_family * families, int n_families, int32_t slot,
-                 const read_fn & read);
+                 const read_fn & read, double vote = 1.0);
 
-    // Loads the span into the RAM tier without uploading it (prewarm beyond the VRAM windows).
-    // Returns true when it was read, false when the tier already held it. The access is not
-    // counted in tier_hits() or tier_misses(); it becomes the most recently used entry. Thread-safe.
-    bool preload(uint32_t file, uint64_t offset, size_t span, const read_fn & read);
+    // Loads the span into the RAM tier without uploading it (prewarm beyond the VRAM windows)
+    // and adds `score` to its tier score. Returns true when it was read, false when the tier
+    // already held it. Not counted in tier_hits() or tier_misses(). Thread-safe.
+    bool preload(uint32_t file, uint64_t offset, size_t span, const read_fn & read, double score = 1.0);
+
+    // Starts a decode step for the tier's score decay.
+    void advance_step() { tier.advance(); }
 
     ggml_backend_dev_t device() const { return dev; }
     size_t entries() const { return tier.capacity(); }
@@ -66,10 +70,12 @@ public:
     bool pinned() const { return staging_pinned; } // staging; the tier itself is pageable
     uint64_t tier_hits() const { return tier.hits(); }
     uint64_t tier_misses() const { return tier.misses(); }
+    double tier_score(uint32_t file, uint64_t offset) const { return tier.score({ file, offset }); }
     uint64_t uploaded_bytes() const { return n_uploaded.load(std::memory_order_relaxed); }
 
 private:
-    les_host_tier::ref load(uint32_t file, uint64_t offset, size_t span, const read_fn & read, bool counted);
+    les_host_tier::ref load(uint32_t file, uint64_t offset, size_t span, const read_fn & read, double vote,
+                            bool counted);
     void upload(const uint8_t * span, size_t span_bytes, const les_upload_family * families, int n_families,
                 int32_t slot);
 

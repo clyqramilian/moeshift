@@ -13,6 +13,8 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cmath>
+#include <map>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -97,6 +99,80 @@ static void test_tier_concurrent_load() {
     }
     for (auto & t : threads) t.join();
     assert(loads == 1);
+}
+
+// Frequency + recency (demand LRFU) replacement, prompt-processing accesses at the cold end.
+static void test_tier_scores() {
+    const auto access = [](les_host_tier & tier, uint64_t key, double vote) {
+        auto ref = tier.acquire({ 0, key }, vote);
+        if (!ref.hit) tier.publish(ref.index, 0);
+        tier.release(ref.index);
+        return ref.hit;
+    };
+    const auto held = [](les_host_tier & tier, uint64_t key) { return tier.score({ 0, key }) >= 0; };
+    std::vector<uint8_t> memory(4 * 16);
+    {
+        les_host_tier tier;
+        tier.init(memory.data(), 16, 2);
+        access(tier, 1, 1); access(tier, 1, 1); access(tier, 1, 1);
+        for (int i = 0; i < 32; ++i) tier.advance();
+        assert(std::fabs(tier.score({ 0, 1 }) - 1.5) < 1e-9);      // half-life of 32 steps
+        for (int i = 0; i < 10; ++i) tier.advance();
+        access(tier, 2, 1);                                         // 1 is older but used more
+        assert(!access(tier, 3, 1) && held(tier, 1) && !held(tier, 2));
+        for (int i = 0; i < 100; ++i) tier.advance();               // 1 decays below a new vote
+        access(tier, 3, 1);
+        assert(!access(tier, 4, 1) && !held(tier, 1) && held(tier, 3) && held(tier, 4));
+    }
+    {
+        // Prompt processing (vote 0) neither raises scores nor displaces more than one decode entry.
+        les_host_tier tier;
+        tier.init(memory.data(), 16, 4);
+        for (uint64_t key : { 1, 2, 3 }) access(tier, key, 1);
+        access(tier, 3, 1);
+        tier.advance();
+        assert(!access(tier, 100, 0));                              // fills the free entry
+        for (uint64_t key = 101; key < 140; ++key) assert(!access(tier, key, 0));
+        assert(held(tier, 1) && held(tier, 2) && held(tier, 3) && held(tier, 139));
+        const double before = tier.score({ 0, 2 });
+        assert(access(tier, 2, 0) && tier.score({ 0, 2 }) == before);
+        assert(!access(tier, 200, 1));                              // the cold prefill entry goes first
+        assert(!held(tier, 139) && held(tier, 1) && held(tier, 2) && held(tier, 3));
+        assert(!access(tier, 201, 0));                              // full of decode entries: evicts the lowest
+        assert(!held(tier, 1) && held(tier, 3));
+    }
+    {
+        // The lazy order matches the decayed scores, checked against a direct computation.
+        std::vector<uint8_t> pool(16 * 16);
+        les_host_tier tier;
+        tier.init(pool.data(), 16, 16);
+        std::map<uint64_t, std::pair<double, uint64_t>> model; // key -> (score, last step)
+        std::mt19937 random(5);
+        uint64_t step = 0;
+        for (int op = 0; op < 4000; ++op) {
+            if (random() % 4 == 0) { tier.advance(); ++step; }
+            const uint64_t key = random() % 40;
+            const double vote = random() % 5 == 0 ? 0.0 : 1.0;
+            const auto now = [&](const std::pair<double, uint64_t> & e) {
+                return e.first * std::exp2(-double(step - e.second) / les_host_tier::kHalfLife);
+            };
+            double lowest = INFINITY;
+            if (!model.count(key) && model.size() == 16) {
+                for (const auto & item : model) lowest = std::min(lowest, now(item.second));
+            }
+            const bool hit = access(tier, key, vote);
+            assert(hit == (model.count(key) == 1));
+            if (!hit && model.size() == 16) {
+                uint64_t evicted = UINT64_MAX;
+                for (const auto & item : model) if (!held(tier, item.first)) evicted = item.first;
+                assert(evicted != UINT64_MAX && now(model[evicted]) <= lowest + 1e-9);
+                model.erase(evicted);
+            }
+            const double base = model.count(key) ? now(model[key]) : 0.0;
+            model[key] = { base + vote, step };
+            assert(std::fabs(tier.score({ 0, key }) - model[key].first) < 1e-9);
+        }
+    }
 }
 
 struct synthetic_experts {
@@ -280,11 +356,11 @@ static void test_preload() {
         std::vector<uint8_t> memory(2 * 16);
         les_host_tier tier;
         tier.init(memory.data(), 16, 2);
-        auto ref = tier.acquire({ 0, 1 }, false);
+        auto ref = tier.acquire({ 0, 1 }, 1.0, false);
         assert(!ref.hit);
         tier.publish(ref.index, 0);
         tier.release(ref.index);
-        ref = tier.acquire({ 0, 1 }, false);
+        ref = tier.acquire({ 0, 1 }, 1.0, false);
         assert(ref.hit);
         tier.release(ref.index);
         assert(tier.hits() == 0 && tier.misses() == 0);
@@ -329,16 +405,19 @@ static void test_preload() {
         }
     };
 
-    // The prewarm order: worst-ranked first, so the best-ranked id is the most recently used.
-    for (int32_t expert = 5; expert >= 0; --expert) assert(preload(expert));
-    assert(!preload(3));                                        // already held: no read
+    // Prewarm rank scores: expert 0 is the best ranked (1), expert 5 the worst (1/6).
+    for (int32_t expert = 0; expert < 6; ++expert) {
+        assert(uploader.preload(0, offset_of(expert), experts.span(), reader(offset_of(expert)), (6.0 - expert) / 6));
+    }
+    assert(std::fabs(uploader.tier_score(0, offset_of(5)) - 1.0 / 6) < 1e-12);
+    assert(!preload(3));                                        // already held: no read, score + 1
     assert(experts.reads == 6 && uploader.uploaded_bytes() == 0);
     assert(uploader.tier_hits() == 0 && uploader.tier_misses() == 0);
 
     assert(!install(2, 0));                                     // a tier hit: no read
     check(2, 0);
     assert(experts.reads == 6 && uploader.tier_hits() == 1);
-    assert(install(10, 1));                                     // evicts expert 5, the least recent
+    assert(install(10, 1));                                     // evicts expert 5, the lowest score
     check(10, 1);
     assert(!install(0, 2) && !install(4, 3));                   // best-ranked ids survived
     check(0, 2);
@@ -375,6 +454,7 @@ int main() {
     ggml_backend_load_all();
     test_tier_policy();
     test_tier_concurrent_load();
+    test_tier_scores();
     test_slot_map_upload();
     test_preload();
     std::cout << "test-les-expert-upload: OK\n";

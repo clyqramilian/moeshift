@@ -1051,8 +1051,10 @@ install_timing start_demand(
     }
 
     // Device slots: each expert goes NVMe -> RAM tier entry -> copy stream -> slot (no direct preadv).
+    // `decode`: the read serves decode (demand, prefetch or prewarm) and votes for the RAM tier
+    // entry; prompt-processing reads vote 0 so they never displace entries decode uses.
     int64_t read_experts_upload(const std::vector<binding> & bindings, const std::string & path, size_t base,
-                                size_t stride, const pending_install * items, int count) {
+                                size_t stride, const pending_install * items, int count, bool decode) {
         les_upload_family families[8];
         const int n = (int) bindings.size();
         GGML_ASSERT(n > 0 && n <= 8);
@@ -1072,7 +1074,7 @@ install_timing start_demand(
                     const size_t lead = read_span_aligned(fd, offset, span, entry, capacity);
                     read_ns += now_ns() - t0;
                     return lead;
-                });
+                }, decode ? 1.0 : 0.0);
             if (read) {
                 stats.n_bytes.fetch_add(span, std::memory_order_relaxed);
             }
@@ -1375,8 +1377,9 @@ install_timing start_demand(
 
     /// Device slots: the ids beyond each layer's VRAM cache region go into the RAM tier, once per
     /// context (the first prewarm). Ranked across layers (every layer's next id before any layer's
-    /// following one) until the tier is full except its staging minimum; loaded best-ranked last,
-    /// so those become the most recently used entries. Later the tier follows demand (plain LRU).
+    /// following one) until the tier is full except its staging minimum. Each starts with a tier
+    /// score from its rank, 1 for the best down to 1/n, below one decode access; the votes of
+    /// actual decode accesses then take over (les_host_tier).
     void prewarm_ram_tier(size_t n_vram) {
         if (!uploader || prewarm_ram_done) {
             return;
@@ -1412,7 +1415,6 @@ install_timing start_demand(
             }
             return;
         }
-        std::reverse(q.begin(), q.end());
         const int n = (int) q.size();
         const int n_th = std::max(1, std::min(moe_ssd_io_threads(), n));
         std::atomic<int> next_item{0}, n_read{0}, n_failed{0};
@@ -1434,7 +1436,7 @@ install_timing start_demand(
                     const llama_pio_file fd = fd_for(path);
                     if (uploader->preload(file_id(path), offset, span, [&](uint8_t * entry, size_t capacity) {
                             return read_span_aligned(fd, offset, span, entry, capacity);
-                        })) {
+                        }, double(n - i) / n)) {
                         n_read.fetch_add(1, std::memory_order_relaxed);
                         n_bytes.fetch_add((int64_t) span, std::memory_order_relaxed);
                     }
@@ -1904,7 +1906,7 @@ install_timing start_demand(
             return 0;
         }
         if (uploader) {
-            return read_experts_upload(bindings, path, base, stride, items, count);
+            return read_experts_upload(bindings, path, base, stride, items, count, window_mode);
         }
 
         // LLAMA_MOE_READ_DELAY_US：给每次读加固定延迟。
@@ -3337,6 +3339,9 @@ void llama_moe_slot_runtime::process(
         }
         if (n_tokens <= 1) {
             pimpl->n_decode_step++;
+            if (pimpl->uploader) {
+                pimpl->uploader->advance_step();
+            }
             pimpl->miss_per_layer_steps++;   // 每 decode 步一次（不是每层）
         } else {
             pimpl->n_prefill_ubatch++;

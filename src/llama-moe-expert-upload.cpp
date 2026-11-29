@@ -104,8 +104,8 @@ void les_expert_uploader::upload(const uint8_t * span, size_t span_bytes, const 
 
 // Returns a referenced tier entry that holds the span, reading it on a miss.
 les_host_tier::ref les_expert_uploader::load(uint32_t file, uint64_t offset, size_t span, const read_fn & read,
-                                             bool counted) {
-    les_host_tier::ref entry = tier.acquire({ file, offset }, counted);
+                                             double vote, bool counted) {
+    les_host_tier::ref entry = tier.acquire({ file, offset }, vote, counted);
     if (!entry.hit) {
         try {
             entry.lead = read(entry.data, tier.entry_size());
@@ -123,7 +123,7 @@ les_host_tier::ref les_expert_uploader::load(uint32_t file, uint64_t offset, siz
 
 bool les_expert_uploader::install(uint32_t file, uint64_t offset, size_t span,
                                   const les_upload_family * families, int n_families, int32_t slot,
-                                  const read_fn & read) {
+                                  const read_fn & read, double vote) {
     if (n_families <= 0 || slot < 0 || span + kAlign > tier.entry_size()) {
         throw std::invalid_argument("les_expert_uploader: invalid install request");
     }
@@ -133,7 +133,7 @@ bool les_expert_uploader::install(uint32_t file, uint64_t offset, size_t span,
             throw std::invalid_argument("les_expert_uploader: family outside the expert span");
         }
     }
-    const les_host_tier::ref entry = load(file, offset, span, read, true);
+    const les_host_tier::ref entry = load(file, offset, span, read, vote, true);
     try {
         upload(entry.data + entry.lead, span, families, n_families, slot);
     } catch (...) {
@@ -144,11 +144,12 @@ bool les_expert_uploader::install(uint32_t file, uint64_t offset, size_t span,
     return !entry.hit;
 }
 
-bool les_expert_uploader::preload(uint32_t file, uint64_t offset, size_t span, const read_fn & read) {
+bool les_expert_uploader::preload(uint32_t file, uint64_t offset, size_t span, const read_fn & read,
+                                  double score) {
     if (span == 0 || span + kAlign > tier.entry_size()) {
         throw std::invalid_argument("les_expert_uploader: invalid preload request");
     }
-    const les_host_tier::ref entry = load(file, offset, span, read, false);
+    const les_host_tier::ref entry = load(file, offset, span, read, score, false);
     tier.release(entry.index);
     return !entry.hit;
 }

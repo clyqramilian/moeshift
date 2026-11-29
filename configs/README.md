@@ -123,8 +123,8 @@ the hardware, so a profile recorded on a Mac serves a Windows PC with the same G
 Relative paths resolve against the configuration file. Each time generation starts, the first
 ids of every layer are loaded into its decode window (window minus the 3 prefetch slots). On a
 discrete GPU the ids that do not fit are also loaded into the RAM tier, once per worker, until the
-tier is full except its staging entries; ids beyond that are ignored. Prompt processing reads
-pass through the same RAM tier, so a long prompt displaces part of it. On the Mac only the
+tier is full except its staging entries, with a starting score from their rank; ids beyond that
+are ignored. Decode use then decides what stays in the tier. On the Mac only the
 window part applies. `env.LLAMA_MOE_QUIET: 0` logs how many ids went to VRAM and to RAM.
 
 ## Flash Next with Q8_0 hyper-connections (optional)
@@ -199,7 +199,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `env.LLAMA_GPU_KEEPALIVE` | `1`; keep the GPU active while the worker exists; `0` disables it |
 | `env.LLAMA_MOE_QUIET` | `1` suppress expert diagnostics; `0` enables them. |
 | `env.LLAMA_MOE_IO_THREADS` | `4`; parallel expert reads per layer (1–64). Raise it only if the storage serves more concurrent reads. |
-| `env.LLAMA_MOE_RAM_CACHE_MIB` | `0`. Discrete GPUs (HIP/CUDA) only; ignored on Metal. Host RAM tier for experts evicted from VRAM: a hit skips the SSD read. `0` keeps only the minimum staging area (about 0.1 GB). The tier is pageable memory; only a small upload staging area (about 0.03 GB) is pinned. Leave room for the system; on a 32 GB PC start with `8192`. See [HIP expert slots](../docs/les/hip-expert-slots.md). |
+| `env.LLAMA_MOE_RAM_CACHE_MIB` | `0`. Discrete GPUs (HIP/CUDA) only; ignored on Metal. Host RAM tier for experts evicted from VRAM: a hit skips the SSD read. It keeps the experts decode needed most often and most recently; prompt processing does not displace them. `0` keeps only the minimum staging area (about 0.1 GB). The tier is pageable memory; only a small upload staging area (about 0.03 GB) is pinned. Leave room for the system; on a 32 GB PC start with `8192`. See [HIP expert slots](../docs/les/hip-expert-slots.md). |
 | `env.LLAMA_MOE_VRAM_EXPERT_MIB` | `0` (off). Discrete GPUs (HIP/CUDA) only; ignored on Metal with a log line. Integer `0..1048576` MiB for all expert slots in VRAM (prefill bank + every decode window). Sets the protected slots per layer to the largest count that fits and overrides `LLAMA_MOE_PROTECTED_SLOTS`; requires the same decode window 12 and prefetch depth 3. Clamped to `min(prefill bank, experts, 1024) - 15` slots. Dense weights, KV cache and compute buffers need VRAM too; a warning names this key when less than 1 GiB stays free. See [HIP expert slots](../docs/les/hip-expert-slots.md#vram-budget-for-expert-slots). |
 | `env.LLAMA_MOE_PREWARM` | Unset (off). Path of a prewarm table written by `tools/moe/hotness.py` (one line per layer, most used experts first); must exist. Loads those experts at the start of each generation; on discrete GPUs the overflow also fills the RAM tier once. See [warm start](#warm-start-from-a-usage-profile). |
 | `env.LLAMA_MOE_SWEEP` | Unset (off). Path of a routing dump to write (one line per generated token and layer); its directory must exist. For recording a usage profile only. |

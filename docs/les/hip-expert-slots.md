@@ -153,8 +153,24 @@ It is the RAM middle tier; every NVMe read lands in one of its entries:
   (`ggml_backend_dev_host_buffer_type`, `hipHostMalloc` on HIP). If pinning
   fails, ggml falls back to pageable memory and the log says so.
 
-Policy is plain LRU by design: it is a second-chance tier behind the existing
-VRAM policy, not a new caching policy.
+Policy: the demand LRFU score of the [protected decode cache](protected-decode-cache.md),
+mirrored in `les_host_tier` (the class itself scores a per-layer expert array
+and is not reused). Every decode access to an entry, which on this tier means a
+VRAM miss from demand, prefetch or prewarm, adds one vote; votes lose half
+their weight every 32 decode steps (the runtime calls `advance_step` once per
+step). The lowest score is evicted, ties by least recent access. The score is
+stored lazily as `log2(score) + last_step / 32`, which orders entries the
+same way as their decayed scores at any later step, so eviction is a sorted
+set and only accesses reorder it.
+
+Prompt processing reads vote 0. A hit does not change the entry; a miss
+inserts the span with score 0, the cold end, so the next miss reuses that
+entry before any entry decode has used. A long prompt therefore displaces at
+most about one decode entry per concurrent reader instead of cycling the
+whole tier (the previous risk 5), and it gets RAM hits only for experts
+decode already keeps there; the rest streams from NVMe, as before. Chosen over
+a staging-only path for prompt reads because it needs no second read path
+and keeps the in-flight sharing of `acquire`.
 
 Size: `LLAMA_MOE_RAM_CACHE_MIB` in the model's `env` object. It is
 rounded down to whole entries and raised to a minimum that covers concurrent
@@ -252,14 +268,14 @@ each layer into its decode window (window minus 3 prefetch slots; reads pass thr
 tier). With device slots it then loads the ids that did not fit into the RAM tier
 (`prewarm_ram_tier`, `les_expert_uploader::preload`): once per worker, ranked across layers
 (every layer's next id before any layer's following one), until the tier is full except its
-staging entries (`4 x LLAMA_MOE_IO_THREADS + 16`). They are inserted best-ranked last, so those
-are the most recently used entries, and are not counted as tier hits or misses. With
+staging entries (`4 x LLAMA_MOE_IO_THREADS + 16`). Each starts with a tier score from its rank,
+1 for the best down to 1/n, below one decode access, and decays like any vote; they are not
+counted as tier hits or misses. With
 `LLAMA_MOE_QUIET: 0` the log reports the VRAM and RAM counts, bytes and wall time.
 On Inkling, visits that share a window share one table entry (merged in visit order).
 
-Limits: the RAM part is loaded only once because the tier is plain LRU and prompt processing
-reads pass through it (risk 5): a long prompt displaces much of it, and afterwards the tier
-follows real demand. Metal is unchanged (no RAM tier).
+Limits: the RAM part is loaded once per worker; afterwards decode votes decide what stays.
+Prompt processing does not displace it (see the policy above). Metal is unchanged (no RAM tier).
 
 ## 3. Configuration keys
 
@@ -327,9 +343,10 @@ Windows; throughput.
 4. **Upload stalls.** If decode is far slower than the NVMe read rate
    suggests, compare `install` against `process` time with
    `LLAMA_MOE_QUIET: 0`.
-5. **Prefill flushes the RAM tier.** A long prompt reads every expert of every
-   layer per microbatch, which cycles the LRU tier; the first decode steps
-   after a long prefill then miss the tier. Measure before adding a bypass.
+5. **Prompt processing streams from NVMe.** Prompt reads no longer cycle the
+   RAM tier, so they hit only experts decode keeps there. If prompt processing
+   becomes slower than before on a long prompt, compare the prefill timings
+   against a run before this change.
 6. **KV growth (`LLAMA_KV_GROW=1`, set by the worker).** It is
    backend-agnostic: the context synchronizes, allocates a larger KV buffer
    from the same (VRAM) buffer type and copies through 1 MiB host chunks. It
@@ -354,4 +371,6 @@ Windows; throughput.
    resident experts while missing ones load) needs a CUDA/HIP `MUL_MAT_ID`
    that skips negative IDs and a device-side wait. Larger change; only after
    the single-phase path is correct and measured.
-3. **Prefill bypass for the RAM tier** if risk 5 shows up in measurements.
+3. **Half-life of the RAM tier score.** It reuses the protected cache's 32
+   decode steps; the tier sees only VRAM misses, so a longer half-life may
+   suit it. Calibrate with real routing traces before changing it.
