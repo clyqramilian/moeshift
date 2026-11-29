@@ -155,6 +155,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1`; overlap prefill reads with computation |
 | `env.LLAMA_GPU_KEEPALIVE` | `1`; keep the GPU active while the worker exists; `0` disables it |
 | `env.LLAMA_MOE_QUIET` | `1` suppress expert diagnostics; `0` enables them. |
+| `env.LLAMA_MOE_TRACE` | Unset. **Diagnostic.** An absolute file path; the worker truncates it at load and appends, for each generated token and MoE layer, the router-selected experts, their cache outcome (decode-window hit, protected hit or miss) and the prefetch predictions for the next layer. About 2 KB per token on Flash Next; writing stops at 64 MiB. When unset, the added work is one null-pointer check per layer. See [expert cache study](../docs/les/expert-cache-study.md). |
 | `env.LLAMA_MOE_DECODE_HANDOFF` | Unset (`0`). **Experimental.** `1` synchronizes the per-layer Metal/CPU decode handoff with Metal events instead of draining the GPU queue; `2` also polls for the GPU signal, which shortens GPU idle time per layer but keeps one CPU core busy during generation. Measured on Flash Next (M6): `2` about +2.8% generation, `1` no gain. See [decode handoff](../docs/les/decode-handoff.md). |
 
 Use the argument names as CLI overrides (`--ctx-size`, `--threads`, etc.).

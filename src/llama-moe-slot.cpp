@@ -532,6 +532,7 @@ struct llama_moe_slot_runtime::impl {
         std::vector<uint64_t> slot_age;
         uint64_t age = 0;
         les_protected_cache protected_cache;
+        std::vector<uint8_t> trace_prefetched; // LLAMA_MOE_TRACE only: published by prefetch, not used since
         std::mutex mutex;
     };
     struct map_userdata {
@@ -928,6 +929,7 @@ install_timing start_demand(
             }
         }
         sweep_init();
+        trace_init();
         prewarm_init();
     }
 
@@ -1078,7 +1080,7 @@ install_timing start_demand(
         }
 
         std::lock_guard<std::mutex> lock(st.mutex);
-        publish_slot_in_window(st, expert, slot);
+        if (publish_slot_in_window(st, expert, slot) && !st.trace_prefetched.empty()) st.trace_prefetched[(size_t) slot] = 1;
     }
 
     /// ── 缓存预热（LLAMA_MOE_PREWARM）───────────────────────────────────
@@ -1392,6 +1394,10 @@ install_timing start_demand(
         if (sweep_fp) {
             fclose(sweep_fp);
             sweep_fp = nullptr;
+        }
+        if (trace_fp) {
+            std::fclose(trace_fp);
+            trace_fp = nullptr;
         }
         for (const auto & item : fds) {
 #ifdef _WIN32
@@ -2283,6 +2289,100 @@ install_timing start_demand(
     FILE * sweep_fp = nullptr;
     std::vector<std::vector<int32_t>> sweep_pred;   // sweep_pred[L] = 给层 L 的预测（来自层 L-1）
 
+    // LLAMA_MOE_TRACE=<absolute path>: binary decode routing trace for tools/moe/cache_sim.py,
+    // format in docs/les/expert-cache-study.md. Unset, the cost is one null check per layer.
+    // process() runs one layer at a time; the prefetch worker never writes the trace.
+    static constexpr size_t kTraceMaxBytes = size_t(64) << 20;
+    FILE * trace_fp = nullptr;
+    size_t trace_bytes = 0;
+
+    void trace_init() {
+        const char * path = std::getenv("LLAMA_MOE_TRACE");
+        if (!path || !*path) {
+            return;
+        }
+        const layer_state * first = nullptr;
+        for (const auto & st : layers) {
+            if (st.enabled && !st.dec_bindings.empty()) {
+                first = &st;
+                break;
+            }
+        }
+        if (decode_window <= 0 || !first) {
+            throw std::runtime_error("LLAMA_MOE_TRACE requires the decode window");
+        }
+        if (n_expert > UINT16_MAX || layers.size() > UINT16_MAX) {
+            throw std::runtime_error("LLAMA_MOE_TRACE supports at most 65535 experts and layers");
+        }
+        trace_fp = std::fopen(path, "wb");
+        if (!trace_fp) {
+            throw std::runtime_error(format("LLAMA_MOE_TRACE: cannot open %s: %s", path, std::strerror(errno)));
+        }
+        for (auto & st : layers) {
+            if (st.enabled) {
+                st.trace_prefetched.assign(st.slot_to_expert.size(), 0);
+            }
+        }
+        const uint16_t fields[10] = {
+            1, // version
+            uint16_t(layers.size()), uint16_t(n_expert), uint16_t(decode_window),
+            uint16_t(lookahead.enabled ? lookahead.depth : 0), uint16_t(lookahead.enabled ? lookahead.read_n : 0),
+            uint16_t(first->protected_cache.recent_limit), uint16_t(first->window_width),
+            uint16_t(decode_aliases ? 1 : 0), // shared loop windows
+            0,
+        };
+        const uint32_t bytes_per_expert = uint32_t(first->pack_bytes);
+        uint8_t header[32];
+        std::memcpy(header, "MOETRACE", 8);
+        std::memcpy(header + 8, fields, sizeof(fields));
+        std::memcpy(header + 28, &bytes_per_expert, 4);
+        trace_write(header, sizeof(header));
+        moe_log("trace: %s (decode steps, limit %zu MiB)", path, kTraceMaxBytes >> 20);
+    }
+
+    // Whole records only: a record that would cross the limit ends the trace.
+    void trace_write(const void * data, size_t n) {
+        if (!trace_fp) {
+            return;
+        }
+        const bool full = trace_bytes + n > kTraceMaxBytes;
+        if (full || std::fwrite(data, 1, n, trace_fp) != n) {
+            moe_log("trace: %s after %zu bytes", full ? "size limit reached" : "write failed", trace_bytes);
+            std::fclose(trace_fp);
+            trace_fp = nullptr;
+            return;
+        }
+        trace_bytes += n;
+    }
+
+    void trace_reset() {
+        const uint8_t tag = 'R';
+        trace_write(&tag, 1);
+    }
+
+    void trace_layer(int layer, const std::vector<int32_t> & experts, const std::vector<uint8_t> & outcome,
+                     const std::vector<int32_t> & pred) {
+        const size_t n = std::min<size_t>(experts.size(), UINT8_MAX);
+        const size_t n_pred = std::min<size_t>(pred.size(), UINT8_MAX);
+        std::vector<uint8_t> record(5 + 3 * n + 2 * n_pred);
+        record[0] = 'L';
+        record[1] = uint8_t(n);
+        record[2] = uint8_t(n_pred);
+        const uint16_t il = uint16_t(layer);
+        std::memcpy(&record[3], &il, 2);
+        for (size_t i = 0; i < n; ++i) {
+            const uint16_t id = uint16_t(experts[i]);
+            std::memcpy(&record[5 + 2 * i], &id, 2);
+            record[5 + 2 * n + i] = outcome[i];
+        }
+        for (size_t i = 0; i < n_pred; ++i) {
+            const uint16_t id = uint16_t(pred[i] >= 0 && pred[i] < n_expert ? pred[i] : UINT16_MAX);
+            std::memcpy(&record[5 + 3 * n + 2 * i], &id, 2);
+        }
+        trace_write(record.data(), record.size());
+        if (layer == last_moe_layer && trace_fp) std::fflush(trace_fp); // keep whole tokens on disk
+    }
+
     // ── 缓存预热表（LLAMA_MOE_PREWARM=<path>）────────────────────────────
     // 文件：每行一层，行号 = 模型层号（与 sweep dump 的 `L<layer>` 同一编号），
     // 行内是逗号/空白分隔的专家 id（`#` 起注释，空行/注释行不占层号）。
@@ -2755,6 +2855,7 @@ void llama_moe_slot_runtime::process(
         }
         // 当前层自己在锁内清（不用再锁）
         llama_moe_slot_runtime::impl::clear_layer_cache(state);
+        if (pimpl->trace_fp) pimpl->trace_reset();
 
         // 缓存预热：窗口刚开、缓存刚清空（每轮生成都会走到这里一次）。
         //
@@ -2788,6 +2889,10 @@ void llama_moe_slot_runtime::process(
     const size_t count = experts.size();
     std::vector<int32_t> slots(count);
     std::vector<uint8_t> requested(pimpl->n_expert, 0);
+    // Trace outcome per router position: 0 recent hit, 1 protected hit, 2 miss; +4 prefetched, unused.
+    const bool trace = pimpl->trace_fp && window_mode && n_rows == 1;
+    std::vector<uint8_t> trace_outcome(trace ? count : 0, 2);
+    std::vector<int32_t> trace_pred;
 
     // 诊断：这个 token 里哪些**位置**会 miss（该位置还不在缓存里）。
     // 注意此时槽位分配还没做，所以只用 expert_to_slot 判断「已驻留」。
@@ -2885,6 +2990,12 @@ void llama_moe_slot_runtime::process(
     for (size_t pos = 0; pos < count; ++pos) {
         const int32_t expert = experts[pos];
         if (state.expert_to_slot[expert] >= 0) {
+            if (trace) {
+                const int32_t resident = state.expert_to_slot[expert];
+                trace_outcome[pos] = uint8_t(
+                    (state.protected_cache.enabled() && state.protected_cache.group[(size_t) resident] == 2 ? 1 : 0) |
+                    (state.trace_prefetched[(size_t) resident] ? 4 : 0));
+            }
             if (window_mode && state.protected_cache.enabled())
                 state.protected_cache.hit(state.expert_to_slot[expert],
                     state.slot_to_expert, state.slot_age, requested, keep);
@@ -3006,6 +3117,11 @@ void llama_moe_slot_runtime::process(
         if (pimpl->sweep_fp && layer + 1 < (int) pimpl->sweep_pred.size()) {
             pimpl->sweep_pred[layer + 1] = pred;
         }
+        if (trace) trace_pred = std::move(pred);
+    }
+    if (trace) {
+        pimpl->trace_layer(layer, experts, trace_outcome, trace_pred);
+        for (int32_t slot : slots) state.trace_prefetched[(size_t) slot] = 0;
     }
 
     // Sparse prompts can reach a large batch size without routing to most experts.

@@ -292,6 +292,33 @@ class RouterTest(RouterFixture):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(b"LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH must be an integer in 0..16", result.stderr)
 
+    def test_trace_path(self):
+        self.stop()
+        env = self.config["models"]["a"]["env"]
+        for value in ("trace.bin", "/tmp/", 1):
+            with self.subTest(value=value):
+                env["LLAMA_MOE_TRACE"] = value
+                self.path.write_text(json.dumps(self.config))
+                result = subprocess.run([BINARY, "--config", str(self.path)], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"LLAMA_MOE_TRACE must be an absolute file path", result.stderr)
+        trace = str(self.root / "trace.bin")
+        env["LLAMA_MOE_TRACE"] = trace
+        self.path.write_text(json.dumps(self.config))
+        self.proc = subprocess.Popen([BINARY, "--config", str(self.path)],
+                                     env=dict(os.environ, MOESHIFT_ROUTER_TEST_LOG=str(self.events)),
+                                     stdout=self.log, stderr=self.log)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                if self.request("GET", "/health")[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        self.assertEqual(self.infer("a")["env"]["LLAMA_MOE_TRACE"], trace)
+        self.assertNotIn("LLAMA_MOE_TRACE", self.infer("b")["env"])
+
     def test_host_and_port_default(self):
         del self.config["host"], self.config["port"]
         self.path.write_text(json.dumps(self.config))
