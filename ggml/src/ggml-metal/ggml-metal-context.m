@@ -91,6 +91,13 @@ struct ggml_metal {
     uint64_t handoff_gate_value;
     struct ggml_cgraph * handoff_gf; // non-NULL while a gated prefix waits; its remaining nodes are not submitted
     int handoff_n_prefix;
+
+    // MoEShift GPU slot lookup (experimental, docs/les/gpu-slot-lookup.md); created on first use
+    id<MTLSharedEvent> host_event; // GPU -> host thread: the graph reached host op number `value`
+    uint64_t host_value;
+    dispatch_queue_t host_queue;   // serial: runs the host ops of a graph in graph order
+    int host_cancel;               // set by synchronize after the GPU finished (atomic access)
+    int host_failed;               // a host op never got its GPU signal (atomic access)
 };
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
@@ -200,6 +207,12 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     res->handoff_gf = NULL;
     res->handoff_n_prefix = 0;
 
+    res->host_event = nil;
+    res->host_value = 0;
+    res->host_queue = NULL;
+    res->host_cancel = 0;
+    res->host_failed = 0;
+
     res->pipelines_ext = ggml_metal_pipelines_init();
 
     return res;
@@ -251,6 +264,13 @@ void ggml_metal_free(ggml_metal_t ctx) {
     [ctx->handoff_done release];
     [ctx->handoff_gate release];
 
+    if (ctx->host_queue) {
+        __atomic_store_n(&ctx->host_cancel, 1, __ATOMIC_RELEASE);
+        dispatch_sync(ctx->host_queue, ^{});
+        dispatch_release(ctx->host_queue);
+    }
+    [ctx->host_event release];
+
     free(ctx);
 }
 
@@ -268,6 +288,18 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
     if (ctx->cmd_buf_last) {
         [ctx->cmd_buf_last waitUntilCompleted];
         ctx->cmd_buf_last = nil;
+    }
+
+    // GPU slot lookup: the host ops of the last graph may still be finishing (their epilogue runs after
+    // the readiness signal). A host op still waiting for its GPU signal now never gets it.
+    if (ctx->host_queue) {
+        __atomic_store_n(&ctx->host_cancel, 1, __ATOMIC_RELEASE);
+        dispatch_sync(ctx->host_queue, ^{});
+        __atomic_store_n(&ctx->host_cancel, 0, __ATOMIC_RELEASE);
+        if (__atomic_exchange_n(&ctx->host_failed, 0, __ATOMIC_ACQ_REL)) {
+            GGML_LOG_ERROR("%s: error: the GPU did not reach a slot lookup host op\n", __func__);
+            ctx->has_error = true;
+        }
     }
 
     // check status of all command buffers
@@ -462,6 +494,32 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+// Encode nodes [idx_start, idx_end) of gf into one compute encoder of cmd_buf and end it.
+static void ggml_metal_encode_nodes(ggml_metal_t ctx, struct ggml_cgraph * gf, id<MTLCommandBuffer> cmd_buf, int idx_start, int idx_end) {
+    ggml_metal_op_t ctx_op = ggml_metal_op_init(
+        ctx->dev,
+        cmd_buf,
+        gf,
+        idx_start,
+        idx_end,
+        ctx->use_fusion,
+        ctx->use_concurrency,
+        ctx->capture_compute,
+        ctx->debug_graph,
+        ctx->debug_fusion);
+
+    for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+        const int res = ggml_metal_op_encode(ctx_op, idx);
+        if (res == 0) {
+            break;
+        }
+
+        idx += res - 1;
+    }
+
+    ggml_metal_op_free(ctx_op);
+}
+
 // Encode nodes [n_nodes_0, n_nodes_0 + n_nodes_1) of ctx->gf into cmd_buf[0.. n_cb) and submit them.
 static void ggml_metal_submit_rest(ggml_metal_t ctx) {
     const int n_cb = ctx->n_cb;
@@ -491,6 +549,247 @@ static void ggml_metal_submit_rest(ggml_metal_t ctx) {
     dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
 }
 
+//
+// MoEShift GPU slot lookup (experimental, uncompiled draft, see docs/les/gpu-slot-lookup.md)
+//
+// A decode graph built with LLAMA_MOE_GPU_SLOT_LOOKUP runs entirely on Metal. Each MoE layer has a
+// host op (the LES slot op, marked with GGML_MOE_GPU_LOOKUP) between the router and the expert
+// matmuls. The graph is cut into command buffers so that
+//   - the command buffer ending at host op k signals host_event = v_k; a serial host queue waits for
+//     v_k and runs the op, which writes the MISSING-phase slot ids and completes one readiness epoch
+//     (les_io) of its layer, after the expert reads it started,
+//   - the RESIDENT phase (slot ids from the GPU table lookup) follows without waiting,
+//   - the command buffer starting at the layer's MISSING phase waits for that epoch.
+// The epoch value is fixed here, before anything is committed: the host op begins exactly one epoch.
+//
+
+static bool ggml_metal_is_host_op(const struct ggml_tensor * node) {
+    return (node->op == GGML_OP_MAP_CUSTOM2 || node->op == GGML_OP_MAP_CUSTOM3) &&
+           node->op_params[GGML_MOE_GPU_LOOKUP_PARAM] == GGML_MOE_GPU_LOOKUP;
+}
+
+static bool ggml_metal_graph_has_host_ops(const struct ggml_cgraph * gf) {
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        if (ggml_metal_is_host_op(gf->nodes[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// first MUL_MAT_ID of a group that may wait for expert reads; returns the ids tensor of the group
+static const struct ggml_tensor * ggml_metal_late_ids(const struct ggml_tensor * node) {
+    if (node->op != GGML_OP_MUL_MAT_ID || node->op_params[GGML_MOE_PHASE_PARAM] == GGML_MOE_PHASE_RESIDENT) {
+        return NULL;
+    }
+    const struct ggml_tensor * ids = node->src[2];
+    return ids->view_src ? ids->view_src : ids;
+}
+
+static void ggml_metal_run_host_op(struct ggml_tensor * node) {
+    if (node->op == GGML_OP_MAP_CUSTOM2) {
+        struct ggml_map_custom2_op_params p;
+        memcpy(&p, node->op_params, sizeof(p));
+        p.fun(node, node->src[0], node->src[1], 0, 1, p.userdata);
+    } else {
+        struct ggml_map_custom3_op_params p;
+        memcpy(&p, node->op_params, sizeof(p));
+        p.fun(node, node->src[0], node->src[1], node->src[2], 0, 1, p.userdata);
+    }
+}
+
+// false: synchronize found the GPU done without this signal (a failed command buffer)
+static bool ggml_metal_host_wait(ggml_metal_t ctx, uint64_t value, int spin_us) {
+    id<MTLSharedEvent> event = ctx->host_event;
+
+    if (spin_us > 0) {
+        // polling avoids the wake-up latency of a blocking wait at the cost of one busy CPU core
+        const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t) spin_us*1000;
+        while (event.signaledValue < value && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) {
+        }
+    }
+
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    while (event.signaledValue < value) {
+        if ([event waitUntilSignaledValue:value timeoutMS:100]) {
+            break;
+        }
+        if (__atomic_load_n(&ctx->host_cancel, __ATOMIC_ACQUIRE)) {
+            return event.signaledValue >= value;
+        }
+        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 > 60ull*1000*1000*1000) {
+            GGML_ABORT("%s: timed out waiting for the GPU slot lookup signal\n", __func__);
+        }
+    }
+
+    return true;
+}
+
+struct ggml_metal_host_job {
+    struct ggml_tensor * node;
+    uint64_t value;
+};
+
+struct ggml_metal_segment {
+    int start;
+    int end;
+    void * wait_ticket; // NULL: no readiness wait
+    uint64_t wait_value;
+    uint64_t signal;    // 0: no host op ends this segment
+};
+
+static enum ggml_status ggml_metal_graph_compute_host_ops(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    const int n = gf->n_nodes;
+
+    if (!ctx->host_queue) {
+        id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
+        ctx->host_event = [device newSharedEvent];
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        ctx->host_queue = dispatch_queue_create("ggml-metal-host", attr);
+        GGML_ASSERT(ctx->host_event && ctx->host_queue);
+    }
+
+    // The readiness values below must be read after the host ops of the previous graph began theirs.
+    dispatch_sync(ctx->host_queue, ^{});
+
+    if (ctx->capture_compute >= 0 && --ctx->capture_compute == 0) {
+        GGML_LOG_WARN("%s: GPU captures are not supported with the GPU slot lookup; skipping\n", __func__);
+        ctx->capture_compute = -1;
+    }
+
+    // per ticket: the value before this graph and the epochs begun by host ops of this graph so far
+    struct { void * ticket; uint64_t base; uint64_t count; } * tickets = calloc(n, sizeof(*tickets));
+    int n_tickets = 0;
+
+    struct ggml_metal_segment * segs = calloc(n + 1, sizeof(*segs));
+    struct ggml_metal_host_job * jobs = calloc(n, sizeof(*jobs));
+    int n_segs = 0;
+    int n_jobs = 0;
+    int spin_us = 0;
+
+    const struct ggml_tensor * group = NULL;
+    segs[0].start = 0;
+
+    for (int i = 0; i < n; ++i) {
+        struct ggml_tensor * node = gf->nodes[i];
+
+        const struct ggml_tensor * ids = ggml_metal_late_ids(node);
+        if (ids && ids != group) {
+            group = ids;
+
+            uint64_t value = 0;
+            void * ticket = les_io_lookup(node->src[0]->data, &value);
+            const bool host = ggml_metal_is_host_op(ids);
+            bool in_graph = false;
+            for (int k = 0; host && k < n_jobs; ++k) {
+                in_graph |= jobs[k].node == ids;
+            }
+            if (!ticket) {
+                if (in_graph) {
+                    GGML_ABORT("%s: GPU slot lookup without a readiness ticket for '%s'\n", __func__, node->src[0]->name);
+                }
+            } else {
+                int t = 0;
+                while (t < n_tickets && tickets[t].ticket != ticket) {
+                    t++;
+                }
+                if (t == n_tickets) {
+                    tickets[t].ticket = ticket;
+                    tickets[t].base = value;
+                    n_tickets++;
+                }
+                // a host op earlier in this graph begins the next epoch; otherwise it already began
+                if (in_graph) {
+                    tickets[t].count++;
+                }
+
+                if (i > segs[n_segs].start) {
+                    segs[n_segs].end = i;
+                    segs[++n_segs].start = i;
+                }
+                segs[n_segs].wait_ticket = ticket;
+                segs[n_segs].wait_value = tickets[t].base + tickets[t].count;
+            }
+        }
+
+        if (ggml_metal_is_host_op(node)) {
+            jobs[n_jobs].node = node;
+            jobs[n_jobs].value = ++ctx->host_value;
+            spin_us = MAX(spin_us, node->op_params[GGML_MOE_GPU_LOOKUP_SPIN_PARAM]);
+
+            segs[n_segs].end = i + 1;
+            segs[n_segs].signal = jobs[n_jobs].value;
+            n_jobs++;
+            segs[++n_segs].start = i + 1;
+        }
+    }
+    segs[n_segs].end = n;
+    if (segs[n_segs].end > segs[n_segs].start || segs[n_segs].wait_ticket) {
+        n_segs++;
+    }
+
+    free(tickets);
+
+    @autoreleasepool {
+        ctx->gf = gf;
+
+        // keep the memory wired
+        ggml_metal_device_rsets_keep_alive(ctx->dev);
+
+        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+
+        // reserve the queue order first; encoding below runs in parallel
+        id<MTLCommandBuffer> * cbs = calloc(n_segs, sizeof(id<MTLCommandBuffer>));
+        for (int k = 0; k < n_segs; ++k) {
+            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+
+            if (segs[k].wait_ticket) {
+                les_io_encode_wait(segs[k].wait_ticket, segs[k].wait_value, cmd_buf);
+            }
+            [cmd_buf enqueue];
+
+            [ctx->cmd_bufs_ext addObject:cmd_buf];
+            [cmd_buf retain];
+
+            cbs[k] = cmd_buf;
+        }
+        ctx->cmd_buf_last = cbs[n_segs - 1];
+
+        // the host ops run in graph order, each once the GPU reached it
+        dispatch_async(ctx->host_queue, ^{
+            for (int k = 0; k < n_jobs; ++k) {
+                if (!ggml_metal_host_wait(ctx, jobs[k].value, spin_us)) {
+                    __atomic_store_n(&ctx->host_failed, 1, __ATOMIC_RELEASE);
+                    break;
+                }
+                ggml_metal_run_host_op(jobs[k].node);
+            }
+            free(jobs);
+        });
+
+        void (^encode)(size_t) = ^(size_t k) {
+            id<MTLCommandBuffer> cmd_buf = cbs[k];
+            ggml_metal_encode_nodes(ctx, gf, cmd_buf, segs[k].start, segs[k].end);
+            if (segs[k].signal) {
+                [cmd_buf encodeSignalEvent:ctx->host_event value:segs[k].signal];
+            }
+            [cmd_buf commit];
+        };
+
+        // the GPU starts on the first segment while the rest is encoded
+        encode(0);
+        if (n_segs > 1) {
+            dispatch_apply(n_segs - 1, ctx->d_queue, ^(size_t k) { encode(k + 1); });
+        }
+
+        free(cbs);
+    }
+
+    free(segs);
+
+    return GGML_STATUS_SUCCESS;
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->handoff_gf) {
         GGML_ABORT("%s: called while a decode handoff gate is pending\n", __func__);
@@ -499,6 +798,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
         return GGML_STATUS_FAILED;
+    }
+
+    if (ggml_metal_graph_has_host_ops(gf)) {
+        return ggml_metal_graph_compute_host_ops(ctx, gf);
     }
 
     // number of nodes encoded by the main thread (empirically determined)
@@ -831,7 +1134,26 @@ enum ggml_status ggml_metal_handoff_finish(ggml_metal_t ctx, uint64_t gate, bool
 void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     //const int64_t t_start = ggml_time_us();
 
-    if (ctx->use_graph_optimize) {
+    if (ctx->use_graph_optimize && ggml_metal_graph_has_host_ops(gf)) {
+        // GPU slot lookup: reorder only within the command buffers that graph_compute_host_ops cuts,
+        // i.e. after each host op and before each layer's MISSING phase.
+        const struct ggml_tensor * group = NULL;
+        int start = 0;
+        for (int i = 0; i <= gf->n_nodes; ++i) {
+            bool cut = i == gf->n_nodes;
+            if (!cut) {
+                const struct ggml_tensor * ids = ggml_metal_late_ids(gf->nodes[i]);
+                cut = ids && ids != group;
+                group = ids ? ids : group;
+                cut |= i > 0 && ggml_metal_is_host_op(gf->nodes[i - 1]);
+            }
+            if (cut && i > start) {
+                struct ggml_cgraph part = ggml_graph_view(gf, start, i);
+                ggml_graph_optimize(&part);
+                start = i;
+            }
+        }
+    } else if (ctx->use_graph_optimize) {
 
         // Readiness is an external dependency: the generic memory-only reorder
         // cannot move late kernels into the ready prefix's command buffer.
@@ -939,28 +1261,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             }
         }
 
-        ggml_metal_op_t ctx_op = ggml_metal_op_init(
-            ctx->dev,
-            cmd_buf,
-            ctx->gf,
-            idx_start,
-            idx_end,
-            ctx->use_fusion,
-            ctx->use_concurrency,
-            ctx->capture_compute,
-            ctx->debug_graph,
-            ctx->debug_fusion);
-
-        for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
-            const int res = ggml_metal_op_encode(ctx_op, idx);
-            if (res == 0) {
-                break;
-            }
-
-            idx += res - 1;
-        }
-
-        ggml_metal_op_free(ctx_op);
+        ggml_metal_encode_nodes(ctx, ctx->gf, cmd_buf, idx_start, idx_end);
 
         if (cb_idx < 2 || ctx->abort_callback == NULL) {
             [cmd_buf commit];

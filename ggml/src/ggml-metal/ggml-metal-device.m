@@ -2,6 +2,7 @@
 
 #import "ggml-impl.h"
 #import "ggml-backend-impl.h"
+#import "ggml-metal-impl.h"
 
 #include <Foundation/Foundation.h>
 
@@ -1136,6 +1137,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_PERMUTE:
         case GGML_OP_CONCAT:
             return true;
+        case GGML_OP_MAP_CUSTOM2:
+        case GGML_OP_MAP_CUSTOM3:
+            // LES GPU slot lookup: a host op run by ggml_metal_graph_compute_host_ops (CPU-visible memory only)
+            return op->op_params[GGML_MOE_GPU_LOOKUP_PARAM] == GGML_MOE_GPU_LOOKUP && dev->props.use_shared_buffers;
         case GGML_OP_ADD:
             if (op->src[0]->type == GGML_TYPE_F16 && op->src[1]->type == GGML_TYPE_F16) {
                 return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&

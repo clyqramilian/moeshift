@@ -11,6 +11,12 @@ enum {
     GGML_MOE_PHASE_PARAM = 1,
     GGML_MOE_SLOT_MARKER_PARAM = 15,
     GGML_MOE_SLOT_MARKER = 0x4c4553,
+    // LLAMA_MOE_GPU_SLOT_LOOKUP (docs/les/gpu-slot-lookup.md): a MAP_CUSTOM2/3 slot op with this
+    // marker runs on the Metal backend's host thread once the GPU reached it. It must complete one
+    // readiness epoch (les_io) of its layer after writing its output; the MISSING phase waits for it.
+    GGML_MOE_GPU_LOOKUP_SPIN_PARAM = 13, // polling budget of the host thread in microseconds
+    GGML_MOE_GPU_LOOKUP_PARAM = 14,
+    GGML_MOE_GPU_LOOKUP = 0x4c4547,
 };
 enum {
     GGML_INKLING_FUSION_PARAM = 15,

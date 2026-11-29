@@ -265,6 +265,13 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                     GGML_LOG_DEBUG("%s: node[%5d] - %-12s %s\n", __func__, idx, ggml_op_name(node->op), "(noop)");
                 }
             } return 1;
+        case GGML_OP_MAP_CUSTOM2:
+        case GGML_OP_MAP_CUSTOM3:
+            if (node->op_params[GGML_MOE_GPU_LOOKUP_PARAM] == GGML_MOE_GPU_LOOKUP) {
+                // runs on the host thread after the command buffer that ends here (ggml-metal-context.m)
+                return 1;
+            }
+            break;
         default:
             {
             } break;
