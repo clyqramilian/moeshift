@@ -198,8 +198,11 @@ int main(int argc, char ** argv) {
             return 1;
         }
 #ifndef LLAMA_LES_METAL_KEEPALIVE
-        std::cerr << "moeshift: expert streaming requires a build with Metal\n";
-        return 1;
+        // Without Metal, experts stream into device slots of another GPU backend (HIP).
+        if (!ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
+            std::cerr << "moeshift: expert streaming requires a GPU backend (Metal or HIP)\n";
+            return 1;
+        }
 #endif
         if (params.les_decode_bank >= params.les_prefill_bank) {
             std::cerr << "moeshift: adaptive expert streaming requires decode bank < prefill bank\n";
