@@ -383,6 +383,17 @@ class RouterTest(RouterFixture):
         self.restart()
         self.assertEqual(self.infer("a")["env"]["LLAMA_MOE_VRAM_LAYER_SPLIT"], "0")
 
+    def test_upload_pipeline(self):
+        self.stop()
+        self.config["models"]["a"]["env"].update(LLAMA_MOE_UPLOAD_PIPELINE=1)
+        self.restart()
+        self.assertEqual(self.infer("a")["env"]["LLAMA_MOE_UPLOAD_PIPELINE"], "1")
+        self.stop()
+        env = self.config["models"]["a"]["env"]
+        for value in ("2", "on", "-1", "1.0"):
+            with self.subTest(value=value):
+                self.rejected(dict(env, LLAMA_MOE_UPLOAD_PIPELINE=value), b"LLAMA_MOE_UPLOAD_PIPELINE must be 0 or 1")
+
     def test_expert_files_resolve_relative_to_config(self):
         self.stop()
         (self.root / "profiles").mkdir()

@@ -450,6 +450,149 @@ static void test_preload() {
     ggml_backend_free(backend);
 }
 
+// LLAMA_MOE_UPLOAD_PIPELINE: batches keep copies in flight per caller; slots are complete after finish().
+// The CPU backend copies synchronously and has no events, so this checks the staging pool, the batch
+// bookkeeping, the tier references and the bytes, not device-side overlap.
+static void test_pipelined_upload() {
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_t backend = ggml_backend_dev_init(cpu, nullptr);
+    assert(backend);
+    synthetic_experts experts;
+    constexpr int n_threads = 6, slots_per_thread = 8, n_slots = n_threads * slots_per_thread;
+    ggml_init_params params = { 3 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    les_upload_family families[3];
+    for (int f = 0; f < 3; ++f) {
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (int64_t) synthetic_experts::family_bytes[f], n_slots);
+        families[f] = { t, experts.family_offset(f), synthetic_experts::family_bytes[f] };
+    }
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    assert(buffer);
+    auto offset_of = [&](int32_t expert) { return synthetic_experts::base + (uint64_t) expert * experts.stride; };
+    auto reader = [&](int32_t expert) {
+        return [&experts, expert, offset = offset_of(expert)](uint8_t * entry, size_t capacity) {
+            return experts.read(offset, entry, experts.span(), capacity);
+        };
+    };
+    auto check = [&](int32_t expert, int32_t slot) {
+        for (int f = 0; f < 3; ++f) {
+            std::vector<uint8_t> got(families[f].bytes);
+            ggml_backend_tensor_get(families[f].tensor, got.data(), (size_t) slot * families[f].bytes, got.size());
+            if (std::memcmp(got.data(), experts.file.data() + offset_of(expert) + families[f].span_offset, got.size()) != 0) {
+                std::cerr << "pipelined mismatch expert " << expert << " slot " << slot << " family " << f << "\n";
+                std::abort();
+            }
+        }
+    };
+
+    bool threw = false;
+    try { les_expert_uploader bad(cpu, experts.span(), 0, 9, 2, 1); } catch (const std::invalid_argument &) { threw = true; }
+    assert(threw);                                              // depth 1 would be no pipeline
+
+    {
+        // Deterministic reuse: a full batch (depth 2) and an empty pool both recycle the batch's oldest buffer.
+        les_expert_uploader small(cpu, experts.span(), 0, 9, 2, 2);
+        les_expert_uploader::batch a(small), b(small);
+        small.install(0, offset_of(0), experts.span(), families, 3, 0, reader(0), 1.0, &a);
+        small.install(0, offset_of(1), experts.span(), families, 3, 1, reader(1), 1.0, &a);
+        assert(small.staging_available() == 0);
+        small.install(0, offset_of(2), experts.span(), families, 3, 2, reader(2), 1.0, &a); // depth reached
+        a.finish();
+        assert(small.staging_available() == 2);
+        small.install(0, offset_of(3), experts.span(), families, 3, 3, reader(3), 1.0, &a);
+        small.install(0, offset_of(4), experts.span(), families, 3, 4, reader(4), 1.0, &b);
+        small.install(0, offset_of(5), experts.span(), families, 3, 5, reader(5), 1.0, &a); // pool empty
+        assert(small.staging_available() == 0);
+        a.finish();
+        b.finish();
+        assert(small.staging_available() == 2 && small.tier_referenced() == 0);
+        for (int32_t e = 0; e < 6; ++e) check(e, e);
+        experts.reads = 0;
+    }
+
+    // Fewer staging buffers (5) than threads x depth (12): batches wait for the pool or reuse their own oldest.
+    les_expert_uploader uploader(cpu, experts.span(), 0, 9, 5, 2);
+    assert(uploader.pipeline_depth() == 2 && !uploader.pipeline_events()); // the CPU device has no events
+    std::atomic<int> installs{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < n_threads; ++t) {
+        threads.emplace_back([&, t]() {
+            std::mt19937 random(100 + t);
+            for (int round = 0; round < 6; ++round) {
+                std::vector<int32_t> last(slots_per_thread, -1);
+                {
+                    les_expert_uploader::batch batch(uploader);
+                    for (int i = 0; i < 20; ++i) {
+                        const int32_t slot = t * slots_per_thread + int(random() % slots_per_thread);
+                        const int32_t expert = int32_t(random() % synthetic_experts::n_expert);
+                        uploader.install(0, offset_of(expert), experts.span(), families, 3, slot, reader(expert), 1.0, &batch);
+                        last[slot - t * slots_per_thread] = expert;
+                        installs++;
+                    }
+                    if (round % 2) batch.finish();              // explicit finish, then the destructor's no-op
+                }
+                for (int i = 0; i < slots_per_thread; ++i) if (last[i] >= 0) check(last[i], t * slots_per_thread + i);
+            }
+        });
+    }
+    for (auto & thread : threads) thread.join();
+    assert(uploader.staging_available() == uploader.staging_entries() && uploader.tier_referenced() == 0);
+    assert((uint64_t) installs.load() == uploader.tier_hits() + uploader.tier_misses());
+    assert((int) uploader.tier_misses() == experts.reads.load());
+    assert(uploader.uploaded_bytes() == (uint64_t) installs.load() * experts.span());
+
+    // A failed read in the middle of a batch: the earlier and later installs complete, nothing stays
+    // referenced or taken, and the failed span loads on the next request.
+    {
+        les_expert_uploader::batch batch(uploader);
+        for (int32_t slot = 0; slot < 3; ++slot) {
+            uploader.install(0, offset_of(slot), experts.span(), families, 3, slot, reader(slot), 1.0, &batch);
+        }
+        threw = false;
+        try {
+            uploader.install(1, offset_of(20), experts.span(), families, 3, 3, // file 1: not in the tier yet
+                [](uint8_t *, size_t) -> size_t { throw std::runtime_error("read failed"); }, 1.0, &batch);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        assert(threw && uploader.tier_referenced() == 0);
+        for (int32_t slot = 4; slot < 6; ++slot) {
+            uploader.install(0, offset_of(slot), experts.span(), families, 3, slot, reader(slot), 1.0, &batch);
+        }
+        batch.finish();
+        for (int32_t slot : { 0, 1, 2, 4, 5 }) check(slot, slot);
+        assert(uploader.staging_available() == uploader.staging_entries() && uploader.tier_referenced() == 0);
+        const int reads = experts.reads.load();
+        assert(uploader.install(1, offset_of(20), experts.span(), families, 3, 3, reader(20), 1.0, &batch));
+        assert(experts.reads == reads + 1);
+    }
+    check(20, 3);
+    assert(uploader.staging_available() == uploader.staging_entries());
+
+    // A batch belongs to one uploader; without a pipeline depth a batch installs synchronously.
+    les_expert_uploader plain(cpu, experts.span(), 0, 6, 1);
+    {
+        les_expert_uploader::batch other(uploader);
+        threw = false;
+        try {
+            plain.install(0, offset_of(1), experts.span(), families, 3, 7, reader(1), 1.0, &other);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        assert(threw);
+        les_expert_uploader::batch own(plain);
+        plain.install(0, offset_of(2), experts.span(), families, 3, 7, reader(2), 1.0, &own);
+        check(2, 7);                                            // complete before finish()
+        assert(plain.staging_available() == 1 && plain.tier_referenced() == 0);
+    }
+    std::cout << "pipelined uploads: " << installs.load() << " installs from " << n_threads << " threads, "
+              << uploader.tier_hits() << " tier hits, " << uploader.tier_misses() << " reads\n";
+
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+
 int main() {
     ggml_backend_load_all();
     test_tier_policy();
@@ -457,6 +600,7 @@ int main() {
     test_tier_scores();
     test_slot_map_upload();
     test_preload();
+    test_pipelined_upload();
     std::cout << "test-les-expert-upload: OK\n";
     return 0;
 }

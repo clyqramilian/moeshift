@@ -30,8 +30,10 @@ bool les_expert_uploader::required(const ggml_tensor * tensor) {
 }
 
 les_expert_uploader::les_expert_uploader(ggml_backend_dev_t dev, size_t max_span, size_t ram_bytes,
-                                         size_t min_entries, size_t staging_entries) : dev(dev) {
-    if (!dev || max_span == 0 || min_entries == 0 || staging_entries == 0) {
+                                         size_t min_entries, size_t staging_entries, int pipeline_depth)
+    : dev(dev), depth(pipeline_depth) {
+    if (!dev || max_span == 0 || min_entries == 0 || staging_entries == 0 || pipeline_depth == 1 ||
+            pipeline_depth < 0) {
         throw std::invalid_argument("les_expert_uploader: invalid device or span");
     }
     // Room for an aligned superset of the span when reads bypass the OS cache.
@@ -65,7 +67,19 @@ les_expert_uploader::les_expert_uploader(ggml_backend_dev_t dev, size_t max_span
     staging_pinned = host_buft != nullptr && ggml_backend_buffer_get_type(staging) == host_buft;
     uint8_t * base = (uint8_t *) les_align_up((size_t) ggml_backend_buffer_get_base(staging), kAlign);
     for (size_t i = 0; i < n_staging; ++i) {
-        staging_free.push_back(base + i * staging_stride);
+        staging_data.push_back(base + i * staging_stride);
+        staging_free.push_back((int) i);
+    }
+    // Pipelined uploads wait for one staging buffer's copy through its event. Without events (the CPU
+    // backend, or a build without them) a wait synchronizes the whole copy stream instead.
+    for (size_t i = 0; depth > 0 && i < n_staging; ++i) {
+        ggml_backend_event_t event = ggml_backend_event_new(dev);
+        if (!event) {
+            for (ggml_backend_event_t e : events) ggml_backend_event_free(e);
+            events.clear();
+            break;
+        }
+        events.push_back(event);
     }
     tier.init(bulk, entry_bytes, n_entries);
 }
@@ -75,29 +89,70 @@ les_expert_uploader::~les_expert_uploader() {
         ggml_backend_synchronize(copy);
         ggml_backend_free(copy);
     }
+    for (ggml_backend_event_t event : events) {
+        ggml_backend_event_free(event);
+    }
     if (staging) {
         ggml_backend_buffer_free(staging);
     }
     llama_pio_free(bulk);
 }
 
+int les_expert_uploader::take_staging(bool wait) {
+    std::unique_lock<std::mutex> lock(staging_mutex);
+    if (wait) {
+        staging_cv.wait(lock, [&] { return !staging_free.empty(); });
+    } else if (staging_free.empty()) {
+        return -1;
+    }
+    const int stage = staging_free.back();
+    staging_free.pop_back();
+    return stage;
+}
+
+void les_expert_uploader::give_staging(int stage) {
+    std::lock_guard<std::mutex> lock(staging_mutex);
+    staging_free.push_back(stage);
+    staging_cv.notify_one();
+}
+
+// Queues the device copies of one staging buffer and, when pipelined, records its event.
+void les_expert_uploader::enqueue(int stage, const les_upload_family * families, int n_families, int32_t slot) {
+    const uint8_t * data = staging_data[(size_t) stage];
+    std::lock_guard<std::mutex> lock(copy_mutex);
+    size_t bytes = 0;
+    for (int i = 0; i < n_families; ++i) {
+        const les_upload_family & family = families[i];
+        ggml_backend_tensor_set_async(copy, family.tensor, data + family.span_offset,
+                                      (size_t) slot * family.bytes, family.bytes);
+        bytes += family.bytes;
+    }
+    if (!events.empty()) {
+        ggml_backend_event_record(events[(size_t) stage], copy);
+    }
+    n_uploaded.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+// Waits until the copies queued from `stage` (and everything queued before them) are done.
+void les_expert_uploader::wait_copy(int stage) {
+    if (!events.empty()) {
+        ggml_backend_event_synchronize(events[(size_t) stage]);
+    } else {
+        ggml_backend_synchronize(copy);
+    }
+}
+
 void les_expert_uploader::upload(const uint8_t * span, size_t span_bytes, const les_upload_family * families,
                                  int n_families, int32_t slot) {
-    uint8_t * stage = nullptr;
-    {
-        std::unique_lock<std::mutex> lock(staging_mutex);
-        staging_cv.wait(lock, [&] { return !staging_free.empty(); });
-        stage = staging_free.back();
-        staging_free.pop_back();
-    }
+    const int stage = take_staging(true);
     // Callers copy into their own staging buffers in parallel; the device copies are serialized.
-    std::memcpy(stage, span, span_bytes);
+    std::memcpy(staging_data[(size_t) stage], span, span_bytes);
     try {
         std::lock_guard<std::mutex> lock(copy_mutex);
         size_t bytes = 0;
         for (int i = 0; i < n_families; ++i) {
             const les_upload_family & family = families[i];
-            ggml_backend_tensor_set_async(copy, family.tensor, stage + family.span_offset,
+            ggml_backend_tensor_set_async(copy, family.tensor, staging_data[(size_t) stage] + family.span_offset,
                                           (size_t) slot * family.bytes, family.bytes);
             bytes += family.bytes;
         }
@@ -105,14 +160,22 @@ void les_expert_uploader::upload(const uint8_t * span, size_t span_bytes, const 
         ggml_backend_synchronize(copy);
         n_uploaded.fetch_add(bytes, std::memory_order_relaxed);
     } catch (...) {
-        std::lock_guard<std::mutex> lock(staging_mutex);
-        staging_free.push_back(stage);
-        staging_cv.notify_one();
+        give_staging(stage);
         throw;
     }
-    std::lock_guard<std::mutex> lock(staging_mutex);
-    staging_free.push_back(stage);
-    staging_cv.notify_one();
+    give_staging(stage);
+}
+
+void les_expert_uploader::batch::finish() {
+    if (in_flight.empty()) {
+        return;
+    }
+    // One stream: the newest copy completes after the older ones.
+    owner.wait_copy(in_flight.back());
+    for (int stage : in_flight) {
+        owner.give_staging(stage);
+    }
+    in_flight.clear();
 }
 
 // Returns a referenced tier entry that holds the span, reading it on a miss.
@@ -136,7 +199,7 @@ les_host_tier::ref les_expert_uploader::load(uint32_t file, uint64_t offset, siz
 
 bool les_expert_uploader::install(uint32_t file, uint64_t offset, size_t span,
                                   const les_upload_family * families, int n_families, int32_t slot,
-                                  const read_fn & read, double vote) {
+                                  const read_fn & read, double vote, batch * pipeline) {
     if (n_families <= 0 || slot < 0 || span + kAlign > tier.entry_size()) {
         throw std::invalid_argument("les_expert_uploader: invalid install request");
     }
@@ -146,7 +209,43 @@ bool les_expert_uploader::install(uint32_t file, uint64_t offset, size_t span,
             throw std::invalid_argument("les_expert_uploader: family outside the expert span");
         }
     }
+    if (pipeline && &pipeline->owner != this) {
+        throw std::invalid_argument("les_expert_uploader: batch of another uploader");
+    }
+    // The read (on a tier miss) runs while this batch's earlier copies are on the bus.
     const les_host_tier::ref entry = load(file, offset, span, read, vote, true);
+    if (pipeline && depth > 0) {
+        int stage = -1;
+        try {
+            // A free buffer, else this batch's oldest once its copy is done. A batch waits for the
+            // pool only while it holds no buffer, so batches never wait for each other's buffers.
+            if (pipeline->in_flight.size() < (size_t) depth) {
+                stage = take_staging(pipeline->in_flight.empty());
+            }
+            if (stage < 0) {
+                stage = pipeline->in_flight.front();
+                pipeline->in_flight.erase(pipeline->in_flight.begin());
+                wait_copy(stage);
+            }
+            std::memcpy(staging_data[(size_t) stage], entry.data + entry.lead, span);
+        } catch (...) {
+            if (stage >= 0) give_staging(stage);
+            tier.release(entry.index);
+            throw;
+        }
+        // The staging buffer holds the span now: the tier entry is free before the copy completes.
+        tier.release(entry.index);
+        try {
+            enqueue(stage, families, n_families, slot);
+        } catch (...) {
+            // Part of the span may be queued: let it finish before the buffer is reused.
+            ggml_backend_synchronize(copy);
+            give_staging(stage);
+            throw;
+        }
+        pipeline->in_flight.push_back(stage);
+        return !entry.hit;
+    }
     try {
         upload(entry.data + entry.lead, span, families, n_families, slot);
     } catch (...) {

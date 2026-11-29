@@ -196,7 +196,8 @@ It is the RAM middle tier; every NVMe read lands in one of its entries:
 - The tier is ordinary pageable memory (`llama_pio_alloc`, 4 KiB-aligned), so
   it can hold many GiB without pinning them. A small separate pool of pinned
   upload buffers (`2 x LLAMA_MOE_IO_THREADS + 2` spans, about 30 MB for
-  Qwen3.6 at 4 threads) comes from the device's host buffer type
+  Qwen3.6 at 4 threads; `3 x LLAMA_MOE_IO_THREADS + 2`, about 40 MB, with the
+  [upload pipeline](#pipelined-uploads)) comes from the device's host buffer type
   (`ggml_backend_dev_host_buffer_type`, `hipHostMalloc` on HIP). If pinning
   fails, ggml falls back to pageable memory and the log says so.
 
@@ -259,8 +260,8 @@ entry: from pageable memory the driver stages through its own pinned buffers
 and the call is synchronous with the host, with throughput that varies by
 driver. The explicit copy costs one `memcpy` per upload (about 0.2–0.3 ms for
 a 2.85 MB Qwen3.6 span, not measured), keeps the DMA at pinned speed, and
-gives each upload a buffer that can later carry an event, so the tier entry
-is free as soon as the `memcpy` is done ([follow-up 1](#follow-ups)).
+gives each upload a buffer that can carry an event, so the tier entry is free
+as soon as the `memcpy` is done (used by the [upload pipeline](#pipelined-uploads)).
 
 **OS file cache.** On builds without Metal the worker sets
 `LLAMA_MOE_F_NOCACHE=1` (`tools/server/server-les.cpp`; Metal keeps `0`), so
@@ -281,7 +282,7 @@ the prefetch worker and prewarm need no other change. `copy_from_loop_cache`
 it a host-to-device copy anyway. The prefill read pipeline and parking stay
 macOS-only.
 
-Why synchronous per expert, not an event per upload:
+Why synchronous per expert by default, not an event per upload:
 
 - **Correctness is by construction.** The upload completes before
   `process()` returns or before the prefetch worker publishes the slot, which
@@ -295,7 +296,54 @@ Why synchronous per expert, not an event per upload:
   4.0 x16, **not measured**), small next to the NVMe read of the same bytes
   (~0.4 ms at 7 GB/s).
 
-Asynchronous demand uploads are deferred; see [follow-ups](#follow-ups).
+### Pipelined uploads
+
+Where the default path serializes, per uploading thread: each install (one expert;
+`install_packed_wave` hands one expert at a time to each of `min(LLAMA_MOE_IO_THREADS, misses)`
+reader threads, the prefetch worker one predicted expert to each helper) reads the span, stages
+it, then holds the copy mutex through `tensor_set_async` and `ggml_backend_synchronize`. So the
+copy stream never has more than one expert queued, the bus idles for each synchronize round trip,
+the other readers queue on the mutex for the whole copy, and a reader's next NVMe read waits until
+its own copy has completed.
+
+`LLAMA_MOE_UPLOAD_PIPELINE: 1` (model `env`, `0`/`1`, default `0`) changes the demand and prewarm
+readers (`install_packed_wave`, also used in prompt processing, and `prewarm_windows`):
+
+- Each reader thread opens a batch (`les_expert_uploader::batch`, via `upload_batch_scope`). An
+  install through it reads the span, copies it into a staging buffer, releases the tier entry,
+  then holds the copy mutex only to queue the copies and record that buffer's event
+  (`ggml_backend_event_record` on the copy backend). It returns without waiting, so the reader's
+  next read and staging copy run while the previous copy is on the bus.
+- Depth 2 per reader (double buffering): the third install waits for the batch's oldest buffer
+  (`ggml_backend_event_synchronize` on its event) and reuses it. A batch with nothing in flight
+  waits for the shared pool; one that holds buffers reuses its own oldest instead, so batches never
+  wait for each other's buffers.
+- The batch ends before the reader thread is joined: one wait for its newest event (the copy
+  stream is in order), then its buffers go back to the pool. `install_pending` therefore returns,
+  and `process()` returns slot IDs, only after every copy completed; the prewarm publishes its
+  slots only after its readers joined. The correctness rule above is unchanged.
+- The prefetch worker keeps the synchronous install: each helper installs one expert and then
+  publishes it, so a batch would add nothing.
+- Without events (the CPU backend, which the end-to-end test forces, or a CUDA/HIP build with
+  `GGML_CUDA_NO_PEER_COPY`) a wait synchronizes the whole copy stream; correct, with less overlap.
+  The load log says which: `upload pipeline depth 2 (events)` or `(no events: ...)`.
+- Staging pool: `3 x LLAMA_MOE_IO_THREADS + 2` pinned spans instead of `2 x ... + 2`: two in
+  flight per demand or prewarm reader, one per prefetch helper, two spare. For Qwen3.6 (2.85 MB
+  spans) at 4 threads that is 14 buffers, about 40 MB pinned instead of 28.5 MB; Flash Next
+  (1.75 MB) about 24.5 MB instead of 17.5 MB. A smaller pool would still be correct (readers wait
+  or reuse their own buffers), only with less overlap.
+- A failed read in the middle of a batch leaves the earlier copies queued; they complete when the
+  batch ends, the failed entry is abandoned in the tier as before, and the reader goes on with its
+  next expert (`install_packed_wave` reports the error after the join, as before).
+
+Opt-in rather than the default: nothing of it has run on a GPU, the event path cannot run in this
+container (the CPU backend has no events), and copies now complete after the install returns, so
+correctness rests on the batch ending before slots are used.
+The tests check the bookkeeping and the bytes, not device-side overlap.
+
+The compute stream still does not wait on these events: the slot-map op is a CPU op and the
+scheduler synchronizes before it, so every copy completes on the CPU side first (deferred, see
+[follow-ups](#follow-ups)).
 
 ### Decode graph without the Metal gate (step 5)
 
@@ -380,7 +428,7 @@ about 14.5 GB; the free-memory warning appears below 1 GiB.
 
 RAM: Windows and apps ~6 GB, `cache-ram` 2048 MiB (a ceiling), the worker and the context
 checkpoint a few GB, plus the 16 GiB tier: about 26–28 GB of 32. Pinned memory is limited to
-the upload staging pool (~30 MB). If the page file grows during generation or Windows reports
+the upload staging pool (~30 MB, ~40 MB with the upload pipeline). If the page file grows during generation or Windows reports
 low memory, lower the tier in steps of 4096 MiB (12288, then 8192).
 
 Policy summary: VRAM windows keep their LRU recent group and LRFU protected group; the RAM tier
@@ -399,6 +447,7 @@ All in the model's `env` object (the existing tuning mechanism):
 | `LLAMA_MOE_IO_THREADS` | Existing (default 4, 1–64). Parallel expert reads per layer; now accepted in the JSON config. |
 | `LLAMA_MOE_VRAM_EXPERT_MIB` | **New.** Budget in MiB for all expert slots in VRAM; sets the protected count. `0` = off. Ignored on Metal. |
 | `LLAMA_MOE_VRAM_LAYER_SPLIT` | **New.** `1` divides that budget between layers by the prewarm table's use counts; `0` (default) = the same count everywhere. Needs `LLAMA_MOE_VRAM_EXPERT_MIB` and `LLAMA_MOE_PREWARM`. Ignored on Metal. |
+| `LLAMA_MOE_UPLOAD_PIPELINE` | **New.** `1` overlaps each reader's next NVMe read with its previous host-to-device copy and waits once per batch; `0` (default) waits per expert. Ignored on Metal. |
 | `LLAMA_MOE_PREWARM`, `LLAMA_MOE_SWEEP` | Existing, now accepted in the JSON config (paths relative to it). Prewarm overflow fills the RAM tier on discrete GPUs. |
 
 ## 4. Architectures
@@ -439,6 +488,15 @@ messages):
   `tests/test-moeshift-e2e.py` (forced upload) a partial budget, the limit (predicted share equal to
   uniform), a table without counts and a worker with three requests, all with output identical to
   plain loading, on the three tiny models.
+- Upload pipeline: `test-les-expert-upload` runs six threads with batches of 20 installs over a
+  5-buffer pool (fewer than threads x depth, so batches wait for the pool or reuse their own
+  buffers), a deterministic reuse case, and a read failure in the middle of a batch; it checks
+  every slot byte, that all staging buffers return and no tier entry stays referenced, and the
+  hit/miss and byte counters. The same test passes under ThreadSanitizer (built by hand with
+  `-fsanitize=thread`). `tests/test-moeshift-e2e.py` runs the pipeline with 1, 4 and 8 I/O threads,
+  without decode windows, with the per-layer split and the prewarm, and in a worker (three
+  requests); outputs are identical to plain loading. All of this runs on the CPU backend, where
+  copies are synchronous and there are no events: the event path and real overlap are untested.
 - VRAM budget, RAM tier policy and prewarm (later commits): the budget fit
   against brute force (`test-les-protected-cache`); the pageable tier with
   pinned staging, LRFU eviction against directly computed decayed scores,
@@ -507,16 +565,20 @@ comes from the same prompt, so it fits them unrealistically well).
 7. **Single-phase decode cost.** Without resident/missing overlap every miss
    is on the critical path. Expect decode speed to depend strongly on the hit
    rate (protected slots, RAM tier).
+8. **Upload pipeline ordering.** If output changes only with
+   `LLAMA_MOE_UPLOAD_PIPELINE: 1`, a copy was used before its batch ended; set it to
+   `0` and send both logs.
 
 ## Follow-ups
 
-1. **Event-based demand uploads (deferred overlap work).** Enqueue demand
-   uploads without synchronizing, record a `ggml_backend_event` on the copy
-   backend, `ggml_backend_event_wait` the compute backend on it inside
-   `process()`, and release the tier entries once the event has completed.
-   This takes the H2D copy of demand misses off the CPU critical path. Do it
-   only if the `install` / `process` counters (`LLAMA_MOE_QUIET: 0`) show that
-   H2D time matters.
+1. **Compute stream waiting on the copy events.** The upload pipeline records
+   an event per staging buffer and the tier entry is free after the staging
+   copy; what remains is to return from `process()` before the copies complete
+   and make the compute backend wait on the last event
+   (`ggml_backend_event_wait`) instead of the CPU. This takes the H2D copy of
+   demand misses off the CPU critical path, but needs the slot-map op to stop
+   being a synchronization point for those slots. Do it only if the `install` /
+   `process` counters (`LLAMA_MOE_QUIET: 0`) show that H2D time matters.
 2. **Two-phase decode on HIP.** The Metal resident/missing split (compute
    resident experts while missing ones load) needs a CUDA/HIP `MUL_MAT_ID`
    that skips negative IDs and a device-side wait. Larger change; only after
@@ -524,3 +586,7 @@ comes from the same prompt, so it fits them unrealistically well).
 3. **Half-life of the RAM tier score.** It reuses the protected cache's 32
    decode steps; the tier sees only VRAM misses, so a longer half-life may
    suit it. Calibrate with real routing traces before changing it.
+4. **CPU compute of RAM-tier experts.** A decode miss that hits the RAM tier
+   could run its expert matmul on the CPU from the tier entry instead of
+   uploading it, like a partial offload. Needs a split expert matmul in the
+   graph; not started.

@@ -75,6 +75,36 @@ constexpr int32_t kSlotPending = -2;
 constexpr int kMoeSsdIoChunk = 256;
 constexpr int kMoeSsdMaxIov = 32;
 
+// LLAMA_MOE_UPLOAD_PIPELINE: copies in flight per uploading thread (double buffering: one staging
+// buffer on the bus while the next expert is read and staged).
+constexpr int kUploadPipelineDepth = 2;
+
+// The device-slot uploads of this thread go through this batch while an upload_batch_scope is open.
+static thread_local les_expert_uploader::batch * tls_upload_batch = nullptr;
+
+// Opens a batch for the installs of this thread when the uploader is pipelined, and closes it
+// (waits for every queued copy) when the scope ends: before the caller joins, publishes slots or
+// returns slot IDs to the graph.
+struct upload_batch_scope {
+    std::unique_ptr<les_expert_uploader::batch> batch;
+    les_expert_uploader::batch * previous = tls_upload_batch;
+
+    explicit upload_batch_scope(les_expert_uploader * uploader) {
+        if (uploader && uploader->pipeline_depth() > 0) {
+            batch = std::make_unique<les_expert_uploader::batch>(*uploader);
+            tls_upload_batch = batch.get();
+        }
+    }
+    ~upload_batch_scope() {
+        if (batch) {
+            batch->finish();
+            tls_upload_batch = previous;
+        }
+    }
+    upload_batch_scope(const upload_batch_scope &) = delete;
+    upload_batch_scope & operator=(const upload_batch_scope &) = delete;
+};
+
 static int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1008,15 +1038,23 @@ install_timing start_demand(
         // Every concurrent reader pins one entry: demand and prefetch helpers, plus slack.
         const size_t min_entries = 4 * (size_t) moe_ssd_io_threads() + 16;
         // One pinned staging buffer per concurrent uploader: demand readers, prefetch and prewarm helpers.
-        const size_t staging_entries = 2 * (size_t) moe_ssd_io_threads() + 2;
-        uploader = std::make_unique<les_expert_uploader>(dev, max_span, ram_cache_bytes(), min_entries, staging_entries);
+        // LLAMA_MOE_UPLOAD_PIPELINE: each demand or prewarm reader keeps up to kUploadPipelineDepth
+        // buffers in flight, one more per reader (prefetch helpers install one expert each).
+        const bool pipeline = les_parse_switch(std::getenv("LLAMA_MOE_UPLOAD_PIPELINE"), "LLAMA_MOE_UPLOAD_PIPELINE");
+        const size_t staging_entries = (pipeline ? 1 + kUploadPipelineDepth : 2) * (size_t) moe_ssd_io_threads() + 2;
+        uploader = std::make_unique<les_expert_uploader>(dev, max_span, ram_cache_bytes(), min_entries, staging_entries,
+                                                         pipeline ? kUploadPipelineDepth : 0);
         ram_min_entries = min_entries;
         moe_log("device slots on %s: RAM tier %zu entries x %.2f MiB = %.0f MiB (pageable), "
-                "upload staging %zu x %.2f MiB (%s), copy backend ready",
+                "upload staging %zu x %.2f MiB (%s), copy backend ready%s",
                 ggml_backend_dev_name(dev), uploader->entries(), mib_of(uploader->entry_bytes()),
                 mib_of(uploader->pool_bytes()), uploader->staging_entries(),
                 mib_of(uploader->staging_bytes() / uploader->staging_entries()),
-                uploader->pinned() ? "pinned" : "pageable, pinning failed");
+                uploader->pinned() ? "pinned" : "pageable, pinning failed",
+                !pipeline ? "" : uploader->pipeline_events()
+                    ? format(", upload pipeline depth %d (events)", uploader->pipeline_depth()).c_str()
+                    : format(", upload pipeline depth %d (no events: waits synchronize the copy stream)",
+                             uploader->pipeline_depth()).c_str());
     }
 
     // Reads [offset, offset + span) into a 4 KiB-aligned tier entry and returns where the span starts.
@@ -1072,13 +1110,16 @@ install_timing start_demand(
         int64_t read_ns = 0;
         for (int item = 0; item < count; ++item) {
             const size_t offset = base + (size_t) items[item].expert * stride;
+            // Inside an upload_batch_scope the copy is only queued; the scope's end completes it.
+            les_expert_uploader::batch * batch =
+                tls_upload_batch && &tls_upload_batch->uploader() == uploader.get() ? tls_upload_batch : nullptr;
             const bool read = uploader->install(file, offset, span, families, n, items[item].slot,
                 [&](uint8_t * entry, size_t capacity) -> size_t {
                     const int64_t t0 = now_ns();
                     const size_t lead = read_span_aligned(fd, offset, span, entry, capacity);
                     read_ns += now_ns() - t0;
                     return lead;
-                }, decode ? 1.0 : 0.0);
+                }, decode ? 1.0 : 0.0, batch);
             if (read) {
                 stats.n_bytes.fetch_add(span, std::memory_order_relaxed);
             }
@@ -1304,6 +1345,7 @@ install_timing start_demand(
         std::atomic<int64_t> n_bytes{0};
         std::vector<uint8_t> failed((size_t) n, 0);
         auto read_one = [&]() {
+            upload_batch_scope pipeline(uploader.get()); // complete before the slots are published below
             for (;;) {
                 const int i = next.fetch_add(1, std::memory_order_relaxed);
                 if (i >= n) {
@@ -2278,7 +2320,9 @@ install_timing start_demand(
         // 单线程还有个副作用：pending 是按 expert id 升序构建的，而 experts 是
         // expert-major（offset = base + expert * stride），所以单线程等于**严格
         // 顺序读文件**，可能接近顺序读速率（实测比 4 线程的随机交织快）。
+        // LLAMA_MOE_UPLOAD_PIPELINE: each reader's uploads complete when its scope ends, before the join.
         if (t.n_th == 1) {
+            upload_batch_scope pipeline(uploader.get());
             for (int i = 0; i < n_reads; ++i) {
                 read_one(i);
             }
@@ -2288,6 +2332,7 @@ install_timing start_demand(
             threads.reserve((size_t) t.n_th);
             for (int th = 0; th < t.n_th; ++th) {
                 threads.emplace_back([&]() {
+                    upload_batch_scope pipeline(uploader.get());
                     for (;;) {
                         const int i = next.fetch_add(1, std::memory_order_relaxed);
                         if (i >= n_reads) {

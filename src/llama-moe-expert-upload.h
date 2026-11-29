@@ -5,7 +5,9 @@
 //
 // The RAM tier is ordinary pageable memory, so it can be large. Each upload copies the span from
 // its tier entry into a small pinned staging buffer and sends that to the device on the copy
-// stream; the staging buffer can later carry an event for asynchronous uploads.
+// stream. By default every install waits for its copy. With a pipeline depth (LLAMA_MOE_UPLOAD_PIPELINE)
+// a caller's installs go through a `batch`: each staging buffer carries an event, the next install's
+// read and staging copy run while the previous copy is on the bus, and the caller waits once.
 
 #include "ggml-backend.h"
 #include "llama-moe-host-tier.h"
@@ -43,21 +45,42 @@ public:
 
     // `max_span`: largest packed expert span. `ram_bytes`: requested tier size (pageable); raised
     // to `min_entries` entries when smaller. `staging_entries`: pinned upload buffers, one per
-    // concurrent uploader; more callers wait for a free one.
+    // concurrent uploader (`pipeline_depth` per batch); more callers wait for a free one.
+    // `pipeline_depth`: 0 = every install waits for its copy; >= 2 = a batch keeps up to that many
+    // copies in flight.
     les_expert_uploader(ggml_backend_dev_t dev, size_t max_span, size_t ram_bytes, size_t min_entries,
-                        size_t staging_entries);
+                        size_t staging_entries, int pipeline_depth = 0);
     ~les_expert_uploader();
 
     les_expert_uploader(const les_expert_uploader &) = delete;
     les_expert_uploader & operator=(const les_expert_uploader &) = delete;
 
+    // One caller's pipelined installs; one batch per thread. An install through a batch returns once
+    // its copy is queued; finish() (or the destructor) waits for all of them and returns the staging
+    // buffers. The slots are complete only after finish(). Without a pipeline depth installs through
+    // a batch wait for their copy, as without one.
+    class batch {
+    public:
+        explicit batch(les_expert_uploader & owner) : owner(owner) {}
+        ~batch() { finish(); }
+        batch(const batch &) = delete;
+        batch & operator=(const batch &) = delete;
+        void finish();
+        const les_expert_uploader & uploader() const { return owner; }
+    private:
+        friend class les_expert_uploader;
+        les_expert_uploader & owner;
+        std::vector<int> in_flight; // staging buffers with queued copies, oldest first
+    };
+
     // Places the expert span (`file`, `offset`, `span` bytes) into `slot` of every family.
     // Reads it with `read` unless the RAM tier holds it. Returns true when it was read.
     // `vote` is the tier score it adds: 1 in decode, 0 in prompt processing (see les_host_tier).
-    // The upload has completed when this returns. Thread-safe.
+    // Without `pipeline` the upload has completed when this returns; with it, after pipeline->finish().
+    // Thread-safe.
     bool install(uint32_t file, uint64_t offset, size_t span,
                  const les_upload_family * families, int n_families, int32_t slot,
-                 const read_fn & read, double vote = 1.0);
+                 const read_fn & read, double vote = 1.0, batch * pipeline = nullptr);
 
     // Loads the span into the RAM tier without uploading it (prewarm beyond the VRAM windows)
     // and adds `score` to its tier score. Returns true when it was read, false when the tier
@@ -74,6 +97,13 @@ public:
     size_t staging_entries() const { return n_staging; }
     size_t staging_bytes() const { return n_staging * staging_stride; }
     bool pinned() const { return staging_pinned; } // staging; the tier itself is pageable
+    int pipeline_depth() const { return depth; }
+    bool pipeline_events() const { return !events.empty(); } // false: a wait synchronizes the copy stream
+    size_t staging_available() {
+        std::lock_guard<std::mutex> lock(staging_mutex);
+        return staging_free.size();
+    }
+    size_t tier_referenced() const { return tier.referenced(); }
     uint64_t tier_hits() const { return tier.hits(); }
     uint64_t tier_misses() const { return tier.misses(); }
     double tier_score(uint32_t file, uint64_t offset) const { return tier.score({ file, offset }); }
@@ -84,6 +114,10 @@ private:
                             bool counted);
     void upload(const uint8_t * span, size_t span_bytes, const les_upload_family * families, int n_families,
                 int32_t slot);
+    void enqueue(int stage, const les_upload_family * families, int n_families, int32_t slot);
+    void wait_copy(int stage);
+    int take_staging(bool wait);
+    void give_staging(int stage);
 
     ggml_backend_dev_t dev = nullptr;
     ggml_backend_t copy = nullptr;              // second backend instance: its own stream on HIP/CUDA
@@ -92,7 +126,10 @@ private:
     size_t n_staging = 0;
     size_t staging_stride = 0;
     bool staging_pinned = false;
-    std::vector<uint8_t *> staging_free;
+    int depth = 0;
+    std::vector<uint8_t *> staging_data;
+    std::vector<ggml_backend_event_t> events;   // one per staging buffer when pipelined and supported
+    std::vector<int> staging_free;
     std::mutex staging_mutex;
     std::condition_variable staging_cv;
     les_host_tier tier;

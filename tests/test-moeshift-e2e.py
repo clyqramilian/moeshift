@@ -11,8 +11,9 @@ expert streaming configuration below. A run with LLAMA_MOE_SKIP_READ=1 must diff
 that wrong expert bytes change the text. The expert diagnostics (LLAMA_MOE_QUIET=0) are parsed
 and the cumulative total[...] counters checked.
 
-Without Metal the device-slot path (les_expert_uploader: RAM tier, staging, VRAM budget, RAM tier
-prewarm, single-phase decode) only runs with slots in device memory. The test-only switch
+Without Metal the device-slot path (les_expert_uploader: RAM tier, staging, VRAM budget and its
+per-layer split, RAM tier prewarm, pipelined uploads, single-phase decode) only runs with slots in
+device memory. The test-only switch
 LLAMA_MOE_DEBUG_FORCE_UPLOAD=1 makes the runtime treat the CPU backend's host slots as device
 slots, so those cases also run in a CPU build. Metal builds ignore the switch, so on macOS the
 forced cases are skipped and the test compares Metal output with plain loading.
@@ -291,6 +292,22 @@ def completion_cases() -> list[tuple[str, dict, str | None]]:
         ("forced upload, LLAMA_MOE_F_NOCACHE=1",
          {**forced, "LLAMA_MOE_F_NOCACHE": "1", "LLAMA_MOE_RAM_CACHE_MIB": "1"}, None),
     ]
+    # Pipelined uploads: batches per reader thread (the inline reader with one I/O thread), staging 3 x threads + 2.
+    pipeline = {**forced, "LLAMA_MOE_UPLOAD_PIPELINE": "1"}
+    cases += [
+        ("forced upload, upload pipeline", {**pipeline, "LLAMA_MOE_RAM_CACHE_MIB": "1"},
+         r"upload staging 14 x .*, upload pipeline depth 2 \("),
+        ("forced upload, upload pipeline, one I/O thread", {**pipeline, "LLAMA_MOE_IO_THREADS": "1",
+                                                            "LLAMA_MOE_RAM_CACHE_MIB": "0"},
+         r"RAM tier 20 entries .* upload staging 5 x .*, upload pipeline depth 2 \("),
+        ("forced upload, upload pipeline, eight I/O threads, RAM tier 64 MiB",
+         {**pipeline, "LLAMA_MOE_IO_THREADS": "8", "LLAMA_MOE_RAM_CACHE_MIB": "64"},
+         r"upload staging 26 x .*, upload pipeline depth 2 \("),
+        ("forced upload, upload pipeline, no decode window",
+         {**FORCE, "LLAMA_MOE_UPLOAD_PIPELINE": "1", "LLAMA_MOE_RAM_CACHE_MIB": "1"}, r"upload pipeline depth 2 \("),
+        ("forced upload, upload pipeline off", {**forced, "LLAMA_MOE_UPLOAD_PIPELINE": "0", "LLAMA_MOE_RAM_CACHE_MIB": "1"},
+         r"upload staging 10 x [\d.]+ MiB \([^)]*\), copy backend ready\n"),
+    ]
     return cases
 
 
@@ -367,6 +384,10 @@ def check_arch(arch: str, bin_dir: Path, tmp: Path, generator) -> list[str]:
         compare("forced upload, per-layer VRAM split at the limit", {**split, "LLAMA_MOE_VRAM_EXPERT_MIB": "100000"},
                 r"LLAMA_MOE_VRAM_LAYER_SPLIT: protected slots per (?:layer|visit) .* predicted decode hit share "
                 r"([\d.]+)% \(uniform \1%\)")
+        # Section 7c of WINDOWS_TEST.md: the split with pipelined uploads, including the prewarm reads.
+        compare("forced upload, per-layer VRAM split + upload pipeline",
+                {**split, "LLAMA_MOE_VRAM_EXPERT_MIB": "budget", "LLAMA_MOE_UPLOAD_PIPELINE": "1"},
+                r"(?s)LLAMA_MOE_VRAM_LAYER_SPLIT: protected slots per .*upload pipeline depth 2 \(.*prewarm: VRAM windows")
         # A table without counts (older hotness.py) keeps the uniform count.
         old_table = fixture.dir / "prewarm-ids.txt"
         old_table.write_text(re.sub(r" uses=\d+ counts=[\d,]+", "", table.read_text()))
@@ -388,7 +409,11 @@ def check_arch(arch: str, bin_dir: Path, tmp: Path, generator) -> list[str]:
                                                             "LLAMA_MOE_PREWARM": str(table)}),
                          ("worker, forced upload, per-layer VRAM split",
                           {**STREAMING, **FORCE, "LLAMA_MOE_RAM_CACHE_MIB": "64", "LLAMA_MOE_PREWARM": str(table),
-                           "LLAMA_MOE_VRAM_LAYER_SPLIT": "1", "LLAMA_MOE_VRAM_EXPERT_MIB": "budget"})]
+                           "LLAMA_MOE_VRAM_LAYER_SPLIT": "1", "LLAMA_MOE_VRAM_EXPERT_MIB": "budget"}),
+                         ("worker, forced upload, per-layer split + upload pipeline",
+                          {**STREAMING, **FORCE, "LLAMA_MOE_RAM_CACHE_MIB": "64", "LLAMA_MOE_PREWARM": str(table),
+                           "LLAMA_MOE_VRAM_LAYER_SPLIT": "1", "LLAMA_MOE_VRAM_EXPERT_MIB": "budget",
+                           "LLAMA_MOE_UPLOAD_PIPELINE": "1"})]
     for name, env in worker_cases:
         env = resolve(fixture, env)
         try:

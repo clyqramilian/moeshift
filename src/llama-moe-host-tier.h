@@ -198,6 +198,14 @@ public:
         return decayed(e);
     }
 
+    // Entries that are referenced or loading (0 when no caller holds one).
+    size_t referenced() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        size_t n = 0;
+        for (const entry & e : entries) n += e.refs > 0 || e.state == state_loading;
+        return n;
+    }
+
     uint64_t hits() const      { std::lock_guard<std::mutex> lock(mutex); return n_hits; }
     uint64_t misses() const    { std::lock_guard<std::mutex> lock(mutex); return n_misses; }
     uint64_t evictions() const { std::lock_guard<std::mutex> lock(mutex); return n_evictions; }
