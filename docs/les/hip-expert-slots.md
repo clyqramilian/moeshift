@@ -179,12 +179,13 @@ reads (`4 x LLAMA_MOE_IO_THREADS + 16` entries, ~0.1 GB). The Mac ignores it.
 **32 GB budget.** Windows and background apps ~5–6 GB; the worker process,
 host copies during load, the context checkpoint (`ctx-checkpoints: 1`) and
 `cache-ram` (default 8192 MiB, which is a ceiling, not an allocation) need
-several more. A RAM tier of **8192 MiB** is a conservative start; 12288 MiB is
-the upper end if `cache-ram` is lowered to 2048–4096. Pinned memory is
-pageable, so Windows can trim it under memory pressure (a trimmed entry is read
-back from the page file, not from the expert files). For Qwen3.6
-8 GiB holds ~2,900 expert spans (~28% of the 10,240 routed experts), for
-Flash Next ~4,800 (~20% of 24,576).
+several more. **8192 MiB** is the conservative baseline. Because the tier is
+pageable, 16384 MiB is the tiered setting when `cache-ram` is lowered to 2048
+(see [tiered placement](#tiered-placement-on-a-discrete-gpu)). Windows can trim
+pageable memory under pressure; a trimmed entry comes back from the page file,
+which is slower than the expert file, so lower the tier rather than let that
+happen. 8 GiB holds ~3,000 Qwen3.6 spans (~29% of the 10,240 routed experts)
+or ~4,900 Flash Next spans (~20% of 24,576).
 
 ### Upload path
 
@@ -290,6 +291,43 @@ On Inkling, visits that share a window share one table entry (merged in visit or
 Limits: the RAM part is loaded once per worker; afterwards decode votes decide what stays.
 Prompt processing does not displace it (see the policy above). Metal is unchanged (no RAM tier).
 
+## Tiered placement on a discrete GPU
+
+Target: 16 GB VRAM and 32 GB RAM holding as much of the expert set as possible. VRAM holds the
+experts decode needs most (decode windows sized by `LLAMA_MOE_VRAM_EXPERT_MIB`, LRFU protected
+group), the pageable RAM tier holds the next tier (`LLAMA_MOE_RAM_CACHE_MIB`, decayed decode
+votes), and the SSD serves the rest. `LLAMA_MOE_PREWARM` fills both from a usage profile.
+
+Arithmetic from the per-expert bytes of the tested quantizations (not measured on the card;
+spans rounded to whole tier entries; the tier entry size follows the widest layer, so mixed
+quantizations hold somewhat fewer):
+
+| | Qwen3.6-35B-A3B UD Q6_K XL | Flash Next IQ3_XXS |
+|---|---:|---:|
+| Expert set | 40 x 256, 2.85 MB each, 29.2 GB | 48 x 512, 1.75 MB each, 42.9 GB |
+| `LLAMA_MOE_VRAM_EXPERT_MIB: 9000` | 61 protected, 76 of 256 per layer (29.7%), 8.7 GB + 0.73 GB prefill bank | 86 protected, 101 of 512 per layer (19.7%), 8.5 GB + 0.89 GB prefill bank |
+| `LLAMA_MOE_RAM_CACHE_MIB: 16384` | ~6,000 spans (58.8%), 17.1 GB | ~9,800 spans (39.9%), 17.1 GB |
+| Held in VRAM or RAM, at most | ~88% | ~60% |
+
+"At most" because the tiers are not exclusive: a span stays in the RAM tier after its upload,
+so an expert can be in both. The tier score counts VRAM misses only, so experts that stay in VRAM
+lose their RAM entries over time and the overlap shrinks during decode. Flash Next does not fit
+mostly in 16 + 32 GB at IQ3_XXS; about 40% of its experts stay on the SSD.
+
+VRAM: dense weights, KV cache and compute buffers come on top of the 9000 MiB (not measured;
+expect 3–5 GB). Raise or lower the budget while Task Manager's dedicated GPU memory stays under
+about 14.5 GB; the free-memory warning appears below 1 GiB.
+
+RAM: Windows and apps ~6 GB, `cache-ram` 2048 MiB (a ceiling), the worker and the context
+checkpoint a few GB, plus the 16 GiB tier: about 26–28 GB of 32. Pinned memory is limited to
+the upload staging pool (~30 MB). If the page file grows during generation or Windows reports
+low memory, lower the tier in steps of 4096 MiB (12288, then 8192).
+
+Policy summary: VRAM windows keep their LRU recent group and LRFU protected group; the RAM tier
+evicts the lowest decayed decode vote and keeps prompt-processing reads at its cold end; the OS
+file cache is bypassed for expert files; prewarm loads the profile's head into VRAM at every
+switch to generation and the remainder into RAM once per worker.
+
 ## 3. Configuration keys
 
 All in the model's `env` object (the existing tuning mechanism):
@@ -331,6 +369,14 @@ messages):
   output, and with a 64 MiB RAM tier 418 of 546 installs were tier hits.
 - mingw-w64 (GCC 13) syntax check of the new and changed files with
   `GGML_USE_HIP` defined.
+
+- VRAM budget, RAM tier policy and prewarm (later commits): the budget fit
+  against brute force (`test-les-protected-cache`); the pageable tier with
+  pinned staging, LRFU eviction against directly computed decayed scores,
+  prompt reads at the cold end and `preload` (`test-les-expert-upload`);
+  `tests/test-moeshift-hotness.py`; router checks for the new keys. The
+  budget, `prewarm_ram_tier` and the unbuffered default only run with device
+  slots and have not run at all.
 
 Not tested: anything on Windows, HIP, an AMD GPU or with a real model;
 quantized expert types; prefetch hits (random synthetic weights make the

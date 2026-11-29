@@ -105,6 +105,13 @@ configuration for 16 GB VRAM and 32 GB RAM with every key explained. Differences
 - `env.LLAMA_MOE_VRAM_EXPERT_MIB` sizes the expert slots in VRAM to a budget instead of
   `LLAMA_MOE_PROTECTED_SLOTS`; `env.LLAMA_MOE_PREWARM` warms the slots and the RAM tier from a
   usage profile (see [warm start](#warm-start-from-a-usage-profile)). Both are off by default.
+- Tiered setting for 16 GB VRAM and 32 GB RAM, after the conservative baseline works:
+  `LLAMA_MOE_VRAM_EXPERT_MIB: 9000` (keep dedicated GPU memory under about 14.5 GB),
+  `LLAMA_MOE_RAM_CACHE_MIB: 16384` with `cache-ram: 2048` (lower the tier in steps of 4096 if
+  Windows runs short of memory) and a `LLAMA_MOE_PREWARM` table. The tier is pageable; only a
+  small upload staging area is pinned. Expert files bypass the Windows file cache. See
+  [tiered placement](../docs/les/hip-expert-slots.md#tiered-placement-on-a-discrete-gpu) and the
+  "Tiered run" stage of the [Windows test runbook](../WINDOWS_TEST.md).
 
 ## Warm start from a usage profile
 

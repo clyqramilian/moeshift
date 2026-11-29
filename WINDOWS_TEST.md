@@ -424,6 +424,80 @@ The optional Q8_0 hyper-connection variant (`tools\moe\convert_hc_q8.py`, see
 [configs/README.md](configs/README.md)) works on Windows without symlink rights: it falls back to
 a hard link for shard 2, which needs the output folder on the same drive. Untested on Windows.
 
+## 7b. Tiered run (follow-up, after the baseline stages) [runtime]
+
+Run this only after stages (b) and (c) above worked and their `results\` files exist. Those
+conservative runs are the baseline; keep them unchanged. This stage gives the experts most of the
+VRAM and half the RAM: VRAM holds the most used experts, a 16 GiB pageable RAM tier holds the
+next ones, and the SSD serves the rest
+([tiered placement](docs/les/hip-expert-slots.md#tiered-placement-on-a-discrete-gpu)).
+
+### 1. Record a usage profile
+
+Copy `qwen36.json` to `qwen36-sweep.json` and add one key to its `env`:
+
+```json
+"LLAMA_MOE_SWEEP": "D:/MoEShift/profiles/qwen36-sweep.txt"
+```
+
+Create `D:\MoEShift\profiles` first; the router refuses a sweep path in a missing folder. Start
+the server with this config and use it the way you will use it later (OpenCode on a real task,
+several requests), or run `bench.py correctness --backend hip --label win-qwen36-sweep`. Avoid
+recording with `bench.py perf`: its prompts are synthetic and would tune the profile to the
+benchmark. Stop the server with Ctrl-C. The file grows by one line per generated token and layer.
+A profile recorded on the Mac with the same GGUF works too (routing does not depend on hardware).
+
+```powershell
+.venv\Scripts\python tools\moe\hotness.py D:\MoEShift\profiles\qwen36-sweep.txt `
+  --out D:\MoEShift\profiles\qwen36-prewarm.txt
+```
+
+Expected: a table with, per layer, how many experts cover 50%, 80% and 95% of uses, then
+`hotness: wrote ...`. Send the printed table back with the results.
+
+### 2. Configuration
+
+`D:\MoEShift\configs\qwen36-tiered.json`: copy `qwen36.json` (not the sweep copy) and change
+only these keys:
+
+| Key | Value | Why |
+|---|---|---|
+| `LLAMA_MOE_VRAM_EXPERT_MIB` | `9000` | Sizes the VRAM expert slots to a budget; overrides `LLAMA_MOE_PROTECTED_SLOTS` (keep that key, it still needs window 12 and depth 3). Expected in the log: `apply_vram_budget: LLAMA_MOE_VRAM_EXPERT_MIB=9000: 61 protected slots per window`. |
+| `LLAMA_MOE_RAM_CACHE_MIB` | `16384` | RAM tier, pageable. Expected: `device slots on ...: RAM tier ~6000 entries ... (pageable), upload staging ... (pinned)`. |
+| `LLAMA_MOE_PREWARM` | `D:/MoEShift/profiles/qwen36-prewarm.txt` | Loads the profile's most used experts into VRAM when generation starts and the next ones into the RAM tier once. Expected: `prewarm: VRAM windows N, RAM tier M of K ids beyond them ...`. |
+| `cache-ram` | `2048` | Unchanged from the baseline; needed to leave room for the tier. |
+
+Tuning, one value at a time, restarting the server after each change:
+
+- **VRAM.** Watch "Dedicated GPU memory" in Task Manager during a 32k-token `perf` run. Keep it
+  under about 14.5 GB. If it is higher, or the log shows `only ... MiB free on ...`, lower
+  `LLAMA_MOE_VRAM_EXPERT_MIB` by 1000. If it stays under 13 GB, raise it by 1000.
+- **RAM.** Watch "Memory" in Task Manager and the page file (Performance tab, "Committed").
+  If memory stays above about 90% or the disk shows page file traffic while generating, lower
+  `LLAMA_MOE_RAM_CACHE_MIB` to `12288`, then `8192`. Close other large applications first.
+
+Flash Next: the same steps with `flash.json` as the base (`ctx-size` that worked in stage (c)),
+the same three keys and a Flash Next profile. Its experts total 42.9 GB, so about 40% of them stay
+on the SSD even with this setting. Its dense weights are larger; start
+`LLAMA_MOE_VRAM_EXPERT_MIB` at `9000` and expect to lower it.
+
+### 3. Run and compare
+
+1. Start the server with `CONFIG=qwen36-tiered`, `RUN=qwen36-tiered` (section 4) and send the
+   curl request.
+2. `bench.py perf --config D:\MoEShift\configs\qwen36-tiered.json --server-log D:\MoEShift\logs\qwen36-tiered.log --backend hip --label win-qwen36-tiered`
+3. `bench.py correctness --backend hip --label win-qwen36-tiered`
+4. Compare with the baseline: put `results\<time>-win-qwen36-perf.md` and
+   `results\<time>-win-qwen36-tiered-perf.md` side by side (decode tok/s, TTFT, VRAM and RAM
+   tier hit rates, NVMe bytes per token, peak RAM and VRAM). For correctness run
+   `bench.py compare results\<baseline>-correctness.json results\<tiered>-correctness.json -v`;
+   the tiers change where experts are read from, not what is computed, so the outputs are
+   expected to be identical on the same machine (not verified).
+5. Flash Next: the same with `--label win-flash-tiered` against the stage (c) results.
+
+If the tiered output differs from the baseline on the same machine, rerun with
+`"LLAMA_MOE_PREWARM"` removed, then with `"LLAMA_MOE_VRAM_EXPERT_MIB": 0`, and send all logs.
+
 ## 8. What to send back
 
 For every stage: the `results\*.md` and `*.json` files, the server log of the run, the exact
@@ -464,6 +538,11 @@ Checked in a Linux container (no Windows, no AMD GPU, no Mac):
   with spaces and a path over 260 characters, a split model, corruption and the free-space check.
 - `tests/test-moeshift-bench.py`: 6 tests pass against a fake streaming server (timings, TTFT,
   log parsing including UTF-16 logs, cached-prompt rejection, correctness dump and compare).
+- Tiered run (7b): `tests/test-moeshift-hotness.py` (synthetic sweep dump), the RAM tier and
+  upload unit tests (`test-les-expert-upload`), the VRAM budget arithmetic
+  (`test-les-protected-cache`) and the router checks for the new keys pass. The budget, the
+  pageable tier, the prewarm into RAM and the unbuffered reads have not run on a GPU; the
+  slot counts in 7b are arithmetic, not log output.
 - The existing `tests/test-moeshift-onboarding.py` (12) and `tests/test-benchmarks.py` (7) still pass.
 - Synthetic prompt sizes were counted with `llama-tokenize` and `models/ggml-vocab-qwen35.gguf`.
 
