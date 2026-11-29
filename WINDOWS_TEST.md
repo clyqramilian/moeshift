@@ -38,7 +38,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\moeshift-eval.ps1 -Ro
   14.5 GiB. In 7b it records the usage profile with the `bench.py correctness` prompts. Flash Next
   correctness and the tiered run use the largest `ctx-size` that worked.
 - It skips the optional runs (`-p0` in section 6; `ctx-size` 65536 in section 7 unless added
-  with `-FlashCtxSizes`), OpenCode and the Mac comparison. The script has not run on Windows yet.
+  with `-FlashCtxSizes`; section 7c), OpenCode and the Mac comparison. The script has not run on
+  Windows yet.
 
 The manual steps below remain the reference.
 
@@ -533,6 +534,63 @@ on the SSD even with this setting. Its dense weights are larger; start
 If the tiered output differs from the baseline on the same machine, rerun with
 `"LLAMA_MOE_PREWARM"` removed, then with `"LLAMA_MOE_VRAM_EXPERT_MIB": 0`, and send all logs.
 
+## 7c. Per-layer split + upload pipeline (optional, after 7b) [runtime]
+
+Run this only after 7b worked; its `results\` files are the comparison. Two opt-in keys on top of
+the tiered config, both off by default, so 7b and the baselines stay as they are
+([per-layer split](docs/les/hip-expert-slots.md#per-layer-split-of-the-budget-by-usage),
+[pipelined uploads](docs/les/hip-expert-slots.md#pipelined-uploads)):
+
+- `LLAMA_MOE_VRAM_LAYER_SPLIT` gives layers whose decode uses spread over many experts more
+  protected VRAM slots and concentrated layers fewer, within the same `LLAMA_MOE_VRAM_EXPERT_MIB`.
+- `LLAMA_MOE_UPLOAD_PIPELINE` lets each reader thread read the next expert from the SSD while the
+  previous one is still being copied to the GPU.
+
+### 1. Profile with use counts
+
+The split needs the use counts that the current `hotness.py` writes into each line's comment.
+Check the 7b table:
+
+```powershell
+Select-String -Path D:\MoEShift\profiles\qwen36-prewarm.txt -Pattern 'counts=' | Select-Object -First 1
+```
+
+If that prints nothing (the table came from an older `hotness.py`), write it again from the 7b
+sweep dump with the command of 7b step 1. The ids do not change, so 7b's prewarm is unaffected.
+
+### 2. Configuration
+
+`D:\MoEShift\configs\qwen36-7c.json`: copy `qwen36-tiered.json` and add two keys to its `env`:
+
+| Key | Value | Expected in the log |
+|---|---|---|
+| `LLAMA_MOE_VRAM_LAYER_SPLIT` | `1` | After the 7b `apply_vram_budget: ... 61 protected slots per window` line (61 from the 7b arithmetic): `apply_layer_split: LLAMA_MOE_VRAM_LAYER_SPLIT: protected slots per layer min A, median B, max C (uniform 61) over 40 layers, expert slots M MiB; predicted decode hit share X% (uniform Y%) from ...`. `M` stays within the budget. At the first generation: `protected-cache: layers=40 recent=15 protected=A..C (sum S, per-layer split)`. `no use counts in ...` means step 1 was skipped. |
+| `LLAMA_MOE_UPLOAD_PIPELINE` | `1` | `device slots on ...: ... upload staging 14 x ... MiB (pinned), copy backend ready, upload pipeline depth 2 (events)`. `(no events: ...)` still works, with less overlap; report it. |
+
+Pinned memory grows by about 11 MB (14 instead of 10 staging buffers at 4 I/O threads). VRAM use
+for expert slots stays within the same budget, so the 7b VRAM limits apply unchanged.
+
+### 3. Run and compare
+
+1. Start the server with `CONFIG=qwen36-7c`, `RUN=qwen36-7c` (section 4) and send the curl request.
+2. `bench.py perf --config D:\MoEShift\configs\qwen36-7c.json --server-log D:\MoEShift\logs\qwen36-7c.log --backend hip --label win-qwen36-7c`
+3. `bench.py correctness --backend hip --label win-qwen36-7c`
+4. Compare `results\<time>-win-qwen36-7c-perf.md` with the 7b `-tiered-perf.md` (decode tok/s, TTFT
+   at each size, VRAM and RAM tier hit rates, NVMe bytes per token). For correctness run
+   `bench.py compare results\<baseline>-correctness.json results\<7c>-correctness.json -v`; the
+   outputs are expected to be identical to the baseline on the same machine (not verified).
+5. Optional, to separate the two effects: the same run with only `LLAMA_MOE_VRAM_LAYER_SPLIT`
+   (`--label win-qwen36-7c-split`) and with only `LLAMA_MOE_UPLOAD_PIPELINE`
+   (`--label win-qwen36-7c-pipeline`). The split is expected to change mostly decode hit rates,
+   the pipeline mostly prompt processing (TTFT), where most uploads happen; neither is measured.
+6. Flash Next: the same keys on its 7b tiered config, with `--label win-flash-7c`.
+
+Send the `apply_layer_split` line with the results: its predicted hit share can then be compared
+with the measured VRAM hit rate. If the output differs from the baseline, rerun with
+`"LLAMA_MOE_UPLOAD_PIPELINE": 0`, then also with `"LLAMA_MOE_VRAM_LAYER_SPLIT": 0`, and send all logs.
+
+`scripts\windows\moeshift-eval.ps1` does not run this stage; run it by hand.
+
 ## 8. What to send back
 
 For every stage: the `results\*.md` and `*.json` files, the server log of the run, the exact
@@ -578,6 +636,11 @@ Checked in a Linux container (no Windows, no AMD GPU, no Mac):
   (`test-les-protected-cache`) and the router checks for the new keys pass. The budget, the
   pageable tier, the prewarm into RAM and the unbuffered reads have not run on a GPU; the
   slot counts in 7b are arithmetic, not log output.
+- Section 7c: the per-layer split (allocator against brute force, use counts, end-to-end output
+  identical to plain loading with the device-slot path forced onto the CPU backend) and the upload
+  pipeline (unit test with concurrent batches and a failure mid-batch, the same end-to-end cases);
+  see [HIP expert slots](docs/les/hip-expert-slots.md#verification). On the CPU backend copies are
+  synchronous and there are no events, so the overlap itself and the event path have not run.
 - The existing `tests/test-moeshift-onboarding.py` (12) and `tests/test-benchmarks.py` (7) still pass.
 - Synthetic prompt sizes were counted with `llama-tokenize` and `models/ggml-vocab-qwen35.gguf`.
 - `scripts/windows/moeshift-eval.ps1`: run with PowerShell 7.4 on Linux against a stand-in server
