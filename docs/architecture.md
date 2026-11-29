@@ -341,4 +341,6 @@ memory and GPU behavior. The repository README presents measured benchmarks;
 [configuration](../configs/README.md) describes supported controls. Detailed
 runtime topics are covered in [adaptive prefill](les/adaptive-prefill.md),
 [protected decode cache](les/protected-decode-cache.md), and
-[GPU keepalive](les/gpu-keepalive.md).
+[GPU keepalive](les/gpu-keepalive.md). The experimental, opt-in
+[decode handoff](les/decode-handoff.md) overlaps the per-layer Metal/CPU
+synchronization in decode.

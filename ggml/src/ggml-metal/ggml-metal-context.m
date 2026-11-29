@@ -13,6 +13,8 @@
 
 #include "bridge.h"
 
+#include <time.h>
+
 #undef MIN
 #undef MAX
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -81,6 +83,14 @@ struct ggml_metal {
     // error state - set when a command buffer fails during synchronize
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
+
+    // MoEShift decode handoff (experimental, docs/les/decode-handoff.md); events are created on first use
+    id<MTLSharedEvent> handoff_done; // GPU -> CPU: the work queued before a handoff host split completed
+    id<MTLSharedEvent> handoff_gate; // CPU -> GPU: the inputs of the gated prefix have been written
+    uint64_t handoff_done_value;
+    uint64_t handoff_gate_value;
+    struct ggml_cgraph * handoff_gf; // non-NULL while a gated prefix waits; its remaining nodes are not submitted
+    int handoff_n_prefix;
 };
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
@@ -183,6 +193,13 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
     res->cmd_buf_last = nil;
 
+    res->handoff_done = nil;
+    res->handoff_gate = nil;
+    res->handoff_done_value = 0;
+    res->handoff_gate_value = 0;
+    res->handoff_gf = NULL;
+    res->handoff_n_prefix = 0;
+
     res->pipelines_ext = ggml_metal_pipelines_init();
 
     return res;
@@ -231,6 +248,9 @@ void ggml_metal_free(ggml_metal_t ctx) {
 
     ggml_metal_device_event_free(ctx->dev, ctx->ev_cpy);
 
+    [ctx->handoff_done release];
+    [ctx->handoff_gate release];
+
     free(ctx);
 }
 
@@ -239,6 +259,11 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
 }
 
 void ggml_metal_synchronize(ggml_metal_t ctx) {
+    // a gated prefix starts only after ggml_metal_handoff_finish, so this wait could never return
+    if (ctx->handoff_gf) {
+        GGML_ABORT("%s: called while a decode handoff gate is pending\n", __func__);
+    }
+
     // wait for any backend operations to finish
     if (ctx->cmd_buf_last) {
         [ctx->cmd_buf_last waitUntilCompleted];
@@ -437,7 +462,40 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+// Encode nodes [n_nodes_0, n_nodes_0 + n_nodes_1) of ctx->gf into cmd_buf[0.. n_cb) and submit them.
+static void ggml_metal_submit_rest(ggml_metal_t ctx) {
+    const int n_cb = ctx->n_cb;
+
+    id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+
+    for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
+        id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+        [cmd_buf retain];
+
+        if (ctx->cmd_bufs[cb_idx].obj) {
+            [ctx->cmd_bufs[cb_idx].obj release];
+        }
+        ctx->cmd_bufs[cb_idx].obj = cmd_buf;
+
+        // always enqueue the first two command buffers
+        // enqueue all of the command buffers if we don't need to abort
+        if (cb_idx < 2 || ctx->abort_callback == NULL) {
+            [cmd_buf enqueue];
+
+            // update the pointer to the last queued command buffer
+            // this is needed to implement synchronize()
+            ctx->cmd_buf_last = cmd_buf;
+        }
+    }
+
+    dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    if (ctx->handoff_gf) {
+        GGML_ABORT("%s: called while a decode handoff gate is pending\n", __func__);
+    }
+
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
         return GGML_STATUS_FAILED;
@@ -539,27 +597,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
         // prepare the rest of the command buffers asynchronously (optional)
         // cmd_buf[0.. n_cb)
-        for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
-            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
-            [cmd_buf retain];
-
-            if (ctx->cmd_bufs[cb_idx].obj) {
-                [ctx->cmd_bufs[cb_idx].obj release];
-            }
-            ctx->cmd_bufs[cb_idx].obj = cmd_buf;
-
-            // always enqueue the first two command buffers
-            // enqueue all of the command buffers if we don't need to abort
-            if (cb_idx < 2 || ctx->abort_callback == NULL) {
-                [cmd_buf enqueue];
-
-                // update the pointer to the last queued command buffer
-                // this is needed to implement synchronize()
-                ctx->cmd_buf_last = cmd_buf;
-            }
-        }
-
-        dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
+        ggml_metal_submit_rest(ctx);
 
         // for debugging: block until graph is computed
         //[ctx->cmd_buf_last waitUntilCompleted];
@@ -621,6 +659,170 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
             ctx->capture_started = false;
         }
+    }
+
+    return GGML_STATUS_SUCCESS;
+}
+
+//
+// MoEShift decode handoff (experimental, uncompiled draft, see docs/les/decode-handoff.md)
+//
+// The scheduler calls these around a host split (the LES slot-map op) between two Metal splits:
+//   signal         - after the split before the host split: queue a completion signal
+//   compute_prefix - before the host split runs: submit the next split's prefix behind a gate
+//   wait           - wait for the completion signal instead of draining the queue
+//   finish         - after the host split wrote the prefix inputs: open the gate, submit the rest
+//
+
+static void ggml_metal_handoff_init(ggml_metal_t ctx) {
+    if (ctx->handoff_done) {
+        return;
+    }
+
+    id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
+
+    ctx->handoff_done = [device newSharedEvent];
+    ctx->handoff_gate = [device newSharedEvent];
+
+    GGML_ASSERT(ctx->handoff_done && ctx->handoff_gate);
+}
+
+uint64_t ggml_metal_handoff_signal(ggml_metal_t ctx) {
+    GGML_ASSERT(ctx->handoff_gf == NULL);
+
+    ggml_metal_handoff_init(ctx);
+
+    @autoreleasepool {
+        // same queue-order contract as ggml_metal_event_record
+        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+        id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+
+        const uint64_t value = ++ctx->handoff_done_value;
+        [cmd_buf encodeSignalEvent:ctx->handoff_done value:value];
+
+        [cmd_buf commit];
+
+        [ctx->cmd_bufs_ext addObject:cmd_buf];
+        ctx->cmd_buf_last = cmd_buf;
+
+        [cmd_buf retain];
+
+        return value;
+    }
+}
+
+void ggml_metal_handoff_wait(ggml_metal_t ctx, uint64_t value, int spin_us) {
+    id<MTLSharedEvent> event = ctx->handoff_done;
+    GGML_ASSERT(event && value > 0 && value <= ctx->handoff_done_value);
+
+    if (spin_us > 0) {
+        // polling avoids the wake-up latency of a blocking wait at the cost of one busy CPU core
+        const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t) spin_us*1000;
+        while (event.signaledValue < value && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) {
+        }
+    }
+
+    if (event.signaledValue < value && ![event waitUntilSignaledValue:value timeoutMS:60000]) {
+        GGML_ABORT("%s: timed out waiting for the decode handoff signal\n", __func__);
+    }
+}
+
+enum ggml_status ggml_metal_handoff_compute_prefix(ggml_metal_t ctx, struct ggml_cgraph * gf, uint64_t * gate) {
+    *gate = 0;
+
+    GGML_ASSERT(ctx->handoff_gf == NULL);
+
+    if (ctx->has_error) {
+        GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
+        return GGML_STATUS_FAILED;
+    }
+
+    // captures and abortable submission keep the ordinary path (the caller falls back)
+    if (ctx->capture_compute >= 0 || ctx->capture_started || (ctx->abort_callback && ctx->n_cb >= 2)) {
+        return GGML_STATUS_SUCCESS;
+    }
+
+    // The prefix ends before the first operation that may wait for expert reads: encode_async looks
+    // up the read epoch at encode time, and the host split that has not run yet begins that epoch.
+    // Everything before it (shared expert, resident experts) depends only on buffer addresses here;
+    // the slot IDs themselves are read by the kernels when the gate opens.
+    int n_prefix = 0;
+    while (n_prefix < gf->n_nodes) {
+        const struct ggml_tensor * op = gf->nodes[n_prefix];
+        if (op->op == GGML_OP_MUL_MAT_ID && op->op_params[GGML_MOE_PHASE_PARAM] != GGML_MOE_PHASE_RESIDENT) {
+            break;
+        }
+        n_prefix++;
+    }
+
+    ggml_metal_handoff_init(ctx);
+
+    // keep the memory wired
+    ggml_metal_device_rsets_keep_alive(ctx->dev);
+
+    @autoreleasepool {
+        const int n_cb = ctx->n_cb;
+
+        ctx->gf = gf;
+
+        ctx->n_nodes_0 = n_prefix;
+        ctx->n_nodes_1 = 0;
+        ctx->n_nodes_per_cb = 0;
+
+        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+
+        id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+        [cmd_buf retain];
+
+        if (ctx->cmd_bufs[n_cb].obj) {
+            [ctx->cmd_bufs[n_cb].obj release];
+        }
+        ctx->cmd_bufs[n_cb].obj = cmd_buf;
+
+        // the wait precedes the compute encoder created by encode_async
+        const uint64_t value = ++ctx->handoff_gate_value;
+        [cmd_buf encodeWaitForEvent:ctx->handoff_gate value:value];
+
+        [cmd_buf enqueue];
+
+        // encodes [0, n_prefix) and commits; the GPU reaches the wait once the queue ahead drains
+        ctx->encode_async(n_cb);
+
+        ctx->cmd_buf_last = cmd_buf;
+
+        ctx->handoff_gf = gf;
+        ctx->handoff_n_prefix = n_prefix;
+
+        *gate = value;
+    }
+
+    return GGML_STATUS_SUCCESS;
+}
+
+enum ggml_status ggml_metal_handoff_finish(ggml_metal_t ctx, uint64_t gate, bool submit_rest) {
+    GGML_ASSERT(ctx->handoff_gf != NULL && gate == ctx->handoff_gate_value);
+
+    struct ggml_cgraph * gf = ctx->handoff_gf;
+
+    // CPU writes to shared buffers precede the signal, as for les_io_signal after expert reads
+    ctx->handoff_gate.signaledValue = gate;
+
+    ctx->handoff_gf = NULL;
+
+    if (!submit_rest) {
+        return GGML_STATUS_SUCCESS;
+    }
+
+    @autoreleasepool {
+        ctx->gf = gf;
+
+        ctx->n_nodes_0 = ctx->handoff_n_prefix;
+        ctx->n_nodes_1 = gf->n_nodes - ctx->handoff_n_prefix;
+
+        ctx->n_nodes_per_cb = (ctx->n_nodes_1 + ctx->n_cb - 1) / ctx->n_cb;
+
+        // read epochs are looked up now, after the host split began them
+        ggml_metal_submit_rest(ctx);
     }
 
     return GGML_STATUS_SUCCESS;

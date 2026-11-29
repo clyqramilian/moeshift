@@ -32,11 +32,33 @@ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     throw std::runtime_error("Unsupported ctx type");
 }
 
+// Experimental decode handoff between Metal and the LES slot-map op (docs/les/decode-handoff.md).
+static int les_decode_handoff_mode() {
+    const char * value = std::getenv("LLAMA_MOE_DECODE_HANDOFF");
+    if (!value || !*value || std::strcmp(value, "0") == 0) {
+        return 0;
+    }
+    if (std::strcmp(value, "1") == 0 || std::strcmp(value, "2") == 0) {
+        return value[0] - '0';
+    }
+    throw std::invalid_argument("LLAMA_MOE_DECODE_HANDOFF must be 0, 1 or 2");
+}
+
+// Only the slot-map op of the guarded resident/missing decode graph carries the marker.
+static bool les_decode_handoff_eligible(const ggml_tensor * node, void * /*user_data*/) {
+    return (node->op == GGML_OP_MAP_CUSTOM1 || node->op == GGML_OP_MAP_CUSTOM2) &&
+           node->op_params[GGML_MOE_SLOT_MARKER_PARAM] == GGML_MOE_SLOT_MARKER;
+}
+
+// Polling budget for mode 2; longer than one decode layer, so the CPU rarely falls back to blocking.
+static constexpr int les_decode_handoff_spin_us = 2000;
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
     model(model),
     moe_slots(model.moe_slot_bank_enabled() ? std::make_unique<llama_moe_slot_runtime>(model) : nullptr),
+    moe_decode_handoff(moe_slots ? les_decode_handoff_mode() : 0),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd())) {
@@ -2649,6 +2671,11 @@ ggml_status llama_context::graph_compute(
             return GGML_STATUS_FAILED;
         }
     }
+
+    // Set on every compute: the scheduler is recreated at phase changes.
+    ggml_backend_sched_set_handoff(sched.get(),
+        moe_decode_handoff > 0 ? les_decode_handoff_eligible : nullptr, nullptr,
+        moe_decode_handoff == 2 ? les_decode_handoff_spin_us : 0);
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {

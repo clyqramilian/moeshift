@@ -602,6 +602,39 @@ static void ggml_backend_metal_set_n_cb(ggml_backend_t backend, int n_cb) {
     ggml_metal_set_n_cb(ctx, n_cb);
 }
 
+// MoEShift decode handoff (experimental, see docs/les/decode-handoff.md)
+
+static uint64_t ggml_backend_metal_handoff_signal(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_metal(backend));
+
+    return ggml_metal_handoff_signal((ggml_metal_t)backend->context);
+}
+
+static void ggml_backend_metal_handoff_wait(ggml_backend_t backend, uint64_t value, int spin_us) {
+    GGML_ASSERT(ggml_backend_is_metal(backend));
+
+    ggml_metal_handoff_wait((ggml_metal_t)backend->context, value, spin_us);
+}
+
+static enum ggml_status ggml_backend_metal_handoff_compute_prefix(ggml_backend_t backend, ggml_cgraph * cgraph, uint64_t * gate) {
+    GGML_ASSERT(ggml_backend_is_metal(backend));
+
+    return ggml_metal_handoff_compute_prefix((ggml_metal_t)backend->context, cgraph, gate);
+}
+
+static enum ggml_status ggml_backend_metal_handoff_finish(ggml_backend_t backend, uint64_t gate, bool submit_rest) {
+    GGML_ASSERT(ggml_backend_is_metal(backend));
+
+    return ggml_metal_handoff_finish((ggml_metal_t)backend->context, gate, submit_rest);
+}
+
+static const ggml_backend_handoff_i ggml_backend_metal_handoff_i = {
+    /* .signal         = */ ggml_backend_metal_handoff_signal,
+    /* .wait           = */ ggml_backend_metal_handoff_wait,
+    /* .compute_prefix = */ ggml_backend_metal_handoff_compute_prefix,
+    /* .finish         = */ ggml_backend_metal_handoff_finish,
+};
+
 static ggml_backend_i ggml_backend_metal_i = {
     /* .get_name                = */ ggml_backend_metal_name,
     /* .free                    = */ ggml_backend_metal_free,
@@ -940,6 +973,10 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
 
     if (strcmp(name, "ggml_backend_metal_buffer_unpark") == 0) {
         return (void *)ggml_backend_metal_buffer_unpark;
+    }
+
+    if (strcmp(name, "ggml_backend_handoff_i") == 0) {
+        return (void *)&ggml_backend_metal_handoff_i;
     }
 
     return NULL;
