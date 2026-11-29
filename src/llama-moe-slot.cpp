@@ -28,17 +28,11 @@
 #include <unordered_map>
 #include <vector>
 
-#ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
-#else
-#include <fcntl.h>
-#include <sys/uio.h>
-#include <unistd.h>
+#include "llama-pio.h"
+
 #ifdef __APPLE__
 #include <sys/mman.h>
 #include <TargetConditionals.h>
-#endif
 #endif
 
 #ifdef GGML_USE_METAL
@@ -1394,11 +1388,7 @@ install_timing start_demand(
             sweep_fp = nullptr;
         }
         for (const auto & item : fds) {
-#ifdef _WIN32
-            _close(item.second);
-#else
-            close(item.second);
-#endif
+            llama_pio_close(item.second);
         }
     }
 
@@ -1493,14 +1483,12 @@ install_timing start_demand(
 
     /// 把已打开的 experts fd 的 F_NOCACHE 拨到 `on`。只改缓存行为，不动数据。
     void apply_experts_nocache(bool on) {
-#ifndef _WIN32
         std::lock_guard<std::mutex> lock(fd_mutex);
         for (const auto & kv : fds) {
-            if (fcntl(kv.second, F_NOCACHE, on ? 1 : 0) != 0) {
+            if (!llama_pio_set_nocache(kv.second, on)) {
                 moe_log("F_NOCACHE 切换失败: %s", std::strerror(errno));
             }
         }
-#endif
         // 只在每个方向各打一次，避免长会话刷屏。
         static bool logged[2] = { false, false };
         if (!logged[on ? 0 : 1]) {
@@ -1510,29 +1498,25 @@ install_timing start_demand(
         }
     }
 
-    int fd_for(const std::string & path) {
+    llama_pio_file fd_for(const std::string & path) {
         std::lock_guard<std::mutex> lock(fd_mutex);
         const auto found = fds.find(path);
         if (found != fds.end()) {
             return found->second;
         }
-#ifdef _WIN32
-        const int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
-#else
-        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (experts_nocache_desired() && fcntl(fd, F_NOCACHE, 1) != 0) {
-            moe_log("F_NOCACHE 设置失败: %s", std::strerror(errno));
-        }
-#endif
-        if (fd < 0) {
+        const llama_pio_file fd = llama_pio_open(path.c_str());
+        if (fd == llama_pio_invalid) {
             throw std::runtime_error(format("failed to open MoE experts file '%s': %s", path.c_str(), std::strerror(errno)));
+        }
+        if (experts_nocache_desired() && !llama_pio_set_nocache(fd, true)) {
+            moe_log("F_NOCACHE 设置失败: %s", std::strerror(errno));
         }
         fds.emplace(path, fd);
         return fd;
     }
 
     // read one contiguous file span into several disjoint buffers, adjusting the iovecs on partial reads
-    void readv_span(int fd, size_t offset, const struct iovec * iov, int niov) {
+    void readv_span(llama_pio_file fd, size_t offset, const llama_pio_iov * iov, int niov) {
         GGML_ASSERT(niov > 0 && niov <= kMoeSsdMaxIov);
         {
             size_t n = 0;
@@ -1550,7 +1534,7 @@ install_timing start_demand(
         }
         size_t done = 0;
         while (done < total) {
-            struct iovec cur[kMoeSsdMaxIov];
+            llama_pio_iov cur[kMoeSsdMaxIov];
             int cn = 0;
             size_t skip = done;
             for (int i = 0; i < niov; ++i) {
@@ -1563,15 +1547,7 @@ install_timing start_demand(
                 skip = 0;
                 cn++;
             }
-#ifdef _WIN32
-            std::lock_guard<std::mutex> lock(io_mutex);
-            if (_lseeki64(fd, (int64_t) (offset + done), SEEK_SET) < 0) {
-                throw std::runtime_error("failed to seek MoE experts");
-            }
-            const ssize_t result = _read(fd, cur[0].iov_base, (unsigned int) cur[0].iov_len);
-#else
-            const ssize_t result = preadv(fd, cur, cn, (off_t) (offset + done));
-#endif
+            const int64_t result = llama_pio_preadv(fd, cur, cn, offset + done);
             if (result < 0 && errno == EINTR) {
                 continue;
             }
@@ -1644,7 +1620,7 @@ install_timing start_demand(
         const size_t base   = window_mode ? state.dec_pack_base   : state.pack_base;
         const size_t stride = window_mode ? state.dec_pack_stride : state.pack_stride;
 
-        struct iovec iov[kMoeSsdMaxIov];
+        llama_pio_iov iov[kMoeSsdMaxIov];
         const int n = (int) order.size();
         if (n <= 0 || n > 8) {
             throw std::runtime_error("invalid MoE packed family count for preadv");
@@ -1671,7 +1647,7 @@ install_timing start_demand(
                 nbytes += bytes;
             }
         }
-        const int fd = fd_for(path);
+        const llama_pio_file fd = fd_for(path);
         const size_t offset = base + (size_t) items[0].expert * stride;
 
         if (mode == 2) {
@@ -1835,7 +1811,7 @@ install_timing start_demand(
 #ifdef __APPLE__
             munmap(prefill_data, prefill_capacity);
 #else
-            std::free(prefill_data);
+            llama_pio_free(prefill_data);
 #endif
             prefill_data = nullptr;
             prefill_capacity = 0;
@@ -1882,7 +1858,7 @@ install_timing start_demand(
             }
             prefill_data = (uint8_t *) data;
 #else
-            prefill_data = (uint8_t *) std::malloc(capacity);
+            prefill_data = (uint8_t *) llama_pio_alloc(capacity, 4096);
             if (!prefill_data) {
                 throw std::bad_alloc();
             }
@@ -1891,11 +1867,11 @@ install_timing start_demand(
         }
         prefill_layer = layer;
         prefill_error.clear();
-        const int fd = fd_for(state.pack_path);
+        const llama_pio_file fd = fd_for(state.pack_path);
         prefill_reader = std::thread([this, layer, fd, bytes]() {
             const int64_t start = now_ns();
             try {
-                struct iovec span = { prefill_data, bytes };
+                llama_pio_iov span = { prefill_data, bytes };
                 readv_span(fd, layers[layer].pack_base, &span, 1);
             } catch (const std::exception & e) {
                 prefill_error = e.what();
@@ -2262,9 +2238,8 @@ install_timing start_demand(
     run_stats g_runs;   // 整进程累计；process() 只在 ith==0 上跑，单线程，无需原子
     std::vector<layer_state> layers;
     std::vector<map_userdata> userdata;
-    std::unordered_map<std::string, int> fds;
+    std::unordered_map<std::string, llama_pio_file> fds;
     std::mutex fd_mutex;
-    std::mutex io_mutex;
     io_stats stats;
     lookahead_expert_prefetch lookahead;
     ggml_tensor * lookahead_pending = nullptr;
