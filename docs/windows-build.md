@@ -131,7 +131,17 @@ first of these variables that is set.
 
 The router prints `MoEShift is ready!` and the API URL. The first request for a model starts a
 worker process that loads it; requests name the model by its alias (`"model": "small"`).
-The worker runs in a Windows job object, so it exits when the router exits. Ctrl-C stops both.
+The worker runs in a Windows job object, so it exits when the router exits, even if the router
+is killed. The worker inherits only the router's standard input, output and error handles, so its
+log lines (including `[moeshift]` diagnostics) appear in the router's console or in a file
+redirected with `2> log`.
+
+Ctrl-C in the console stops the router. The worker runs in its own console process group and
+does not receive that Ctrl-C; the router stops it by sending CTRL_BREAK to that group, which
+the worker handles like a stop request, and terminates it if it has not exited within
+10 seconds. CTRL_BREAK only reaches the worker when both share a console. When the router runs
+without a console (for example as a background task), the worker is terminated after the
+10 seconds.
 
 ### Worker mode (for debugging)
 
@@ -144,7 +154,8 @@ A worker can also be started directly, without a configuration file:
 ```
 
 Worker mode accepts only `--host`, `--port`, `--timeout` and the model options
-`--model`, `--ctx-size`, `--ctx-checkpoints`, `--n-gpu-layers`, `--flash-attn`,
+`--model`, `--moe-experts`, `--ctx-size`, `--ctx-checkpoints`, `--prefill-max-tokens`,
+`--moe-prefill-bank`, `--moe-decode-bank`, `--n-gpu-layers`, `--flash-attn`,
 `--cache-type-k`, `--cache-type-v`, `--cache-ram`, `--threads`, `--no-mmap` and `--alias`.
 The host is always `127.0.0.1`. Stop it with Ctrl-C.
 
