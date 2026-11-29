@@ -114,7 +114,7 @@ class Fixture:
         # Every token is one character. llama-completion prints through the common logger, which is
         # never flushed at exit (common_log_main()), so a loaded machine can lose the end of the text:
         # run again when it is short.
-        for _ in range(3):
+        for _ in range(5):
             result = subprocess.run(command, env=clean_env({"LLAMA_MOE_QUIET": "0", **(env or {})}),
                                     capture_output=True, timeout=300)
             stderr = result.stderr.decode(errors="replace")
@@ -212,8 +212,8 @@ class Fixture:
                     try:
                         if http_json(port, "GET", "/health").get("status") == "ok":
                             break
-                    except (OSError, ValueError, http.client.HTTPException):
-                        pass
+                    except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+                        pass  # not listening yet, or 503 while the model loads
                     if proc.poll() is not None or time.monotonic() > deadline:
                         raise RuntimeError("worker did not start:\n" + log_path.read_text(errors="replace")[-4000:])
                     time.sleep(0.1)
