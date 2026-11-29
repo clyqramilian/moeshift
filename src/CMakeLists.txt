@@ -31,6 +31,8 @@ add_library(llama
             llama-memory-hybrid-idx.cpp
             llama-memory-recurrent.cpp
             llama-mmap.cpp
+            llama-pio.cpp
+            llama-pio.h
             llama-ssd-rows.cpp
             llama-moe-tensor-loader.cpp
             llama-moe-tensor-loader.h
