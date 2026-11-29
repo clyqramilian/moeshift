@@ -107,6 +107,54 @@ static void test_demand_lrfu() {
     for (float f : cache.frequency) assert(f == 0);
 }
 
+// LLAMA_MOE_VRAM_EXPERT_MIB: parsing and the protected-slot fit used by the tensor loader.
+static void test_vram_budget() {
+    assert(les_parse_vram_expert_mib(nullptr) == 0);
+    assert(les_parse_vram_expert_mib("") == 0);
+    assert(les_parse_vram_expert_mib("0") == 0);
+    assert(les_parse_vram_expert_mib("10240") == 10240);
+    assert(les_parse_vram_expert_mib("1048576") == 1048576);
+    for (const char * invalid : {"-1", "+1", " 1", "1x", "1.5", "1048577", "999999999999999999999999"}) {
+        bool rejected = false;
+        try { (void) les_parse_vram_expert_mib(invalid); }
+        catch (const std::invalid_argument &) { rejected = true; }
+        assert(rejected);
+    }
+    const auto check = [](size_t budget, int maximum, const auto & bytes_for) {
+        const les_budget_fit fit = les_fit_protected_slots(budget, maximum, bytes_for);
+        int expected = -1;
+        for (int slots = 0; slots <= maximum; ++slots) if (bytes_for(slots) <= budget) expected = slots;
+        assert(fit.below_minimum == (expected < 0));
+        assert(fit.slots == std::max(expected, 0));
+        assert(fit.bytes == bytes_for(fit.slots));
+        assert(fit.at_maximum == (expected == maximum));
+        return fit;
+    };
+    // Qwen3.6 UD Q6_K XL: 40 layers, 113.8852 MB per protected slot across layers, 256-slot prefill bank.
+    const size_t qwen_expert = 2847130;
+    const auto qwen = [&](int slots) { return 256 * qwen_expert + 40 * size_t(15 + slots) * qwen_expert; };
+    const int qwen_max = 256 - 15; // min(prefill bank, experts, 1024) - 15
+    les_budget_fit fit = check(size_t(10240) << 20, qwen_max, qwen);
+    assert(fit.slots == 72 && qwen(72) <= size_t(10240) << 20 && qwen(73) > size_t(10240) << 20);
+    fit = check(size_t(1) << 20, qwen_max, qwen);
+    assert(fit.below_minimum && fit.slots == 0);
+    fit = check(size_t(1) << 40, qwen_max, qwen);
+    assert(fit.at_maximum && fit.slots == 241 && 15 + fit.slots == 256);
+    // Inkling 2 Mini: 12 blocks visited once, 12 visited three times sharing a window capped at 128.
+    const size_t inkling_expert = 4810752;
+    const auto inkling = [&](int slots) {
+        size_t width = 0;
+        for (int block = 0; block < 12; ++block) width += 15 + slots;
+        for (int block = 0; block < 12; ++block) width += std::min(128, 3 * (15 + slots));
+        return (128 + width) * inkling_expert;
+    };
+    for (size_t mib = 0; mib <= 16384; mib += 97) check(mib << 20, 113, inkling);
+    for (size_t mib = 0; mib <= 40960; mib += 211) check(mib << 20, qwen_max, qwen);
+    // A plateau (every window at its cap) keeps the largest count, which adds no memory.
+    fit = check(size_t(1) << 40, 113, inkling);
+    assert(fit.at_maximum && fit.bytes == inkling(113));
+}
+
 int main() {
     assert(les_parse_protected_slots(nullptr, 497) == 24);
     assert(les_parse_protected_slots("0", 497) == 0);
@@ -119,5 +167,6 @@ int main() {
     }
     for (int slots : {1, 23, 32, 64}) test_capacity(slots);
     test_demand_lrfu();
-    std::cout << "Protected cache invariants passed at 1, 23, 32 and 64 slots; demand LRFU accounting and phase change passed\n";
+    test_vram_budget();
+    std::cout << "Protected cache invariants passed at 1, 23, 32 and 64 slots; demand LRFU accounting and phase change passed; VRAM budget fit passed\n";
 }

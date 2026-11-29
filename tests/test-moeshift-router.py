@@ -324,6 +324,45 @@ class RouterTest(RouterFixture):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(message, result.stderr)
 
+    def restart(self):
+        self.path.write_text(json.dumps(self.config))
+        self.proc = subprocess.Popen([BINARY, "--config", str(self.path)],
+                                     env=dict(os.environ, MOESHIFT_ROUTER_TEST_LOG=str(self.events)),
+                                     stdout=self.log, stderr=self.log)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                if self.request("GET", "/health")[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+
+    def rejected(self, env, message):
+        config = dict(self.config, models=dict(self.config["models"], a=dict(self.config["models"]["a"], env=env)))
+        self.path.write_text(json.dumps(config))
+        result = subprocess.run([BINARY, "--config", str(self.path)], capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(message, result.stderr)
+
+    def test_vram_expert_budget(self):
+        self.stop()
+        self.config["models"]["a"]["env"].update(LLAMA_MOE_DECODE_WINDOW=12, LLAMA_MOE_VRAM_EXPERT_MIB=10240)
+        self.restart()
+        self.assertEqual(self.infer("a")["env"]["LLAMA_MOE_VRAM_EXPERT_MIB"], "10240")
+        self.stop()
+        env = self.config["models"]["a"]["env"]
+        for value in ("-1", "1048577", "1.5", "x"):
+            with self.subTest(value=value):
+                self.rejected(dict(env, LLAMA_MOE_VRAM_EXPERT_MIB=value),
+                              b"LLAMA_MOE_VRAM_EXPERT_MIB must be an integer in 0..1048576")
+        # The budget sizes the protected cache, which needs window 12 and prefetch depth 3.
+        self.rejected(dict(env, LLAMA_MOE_DECODE_WINDOW=2), b"Protected LRFU cache requires decode window 12")
+        self.rejected(dict(env, LLAMA_MOE_LOOKAHEAD_PREFETCH=0), b"Protected LRFU cache requires decode window 12")
+        self.config["models"]["a"]["env"].update(LLAMA_MOE_DECODE_WINDOW=2, LLAMA_MOE_VRAM_EXPERT_MIB=0)
+        self.restart()
+        self.assertEqual(self.infer("a")["env"]["LLAMA_MOE_VRAM_EXPERT_MIB"], "0")
+
     def test_host_and_port_default(self):
         del self.config["host"], self.config["port"]
         self.path.write_text(json.dumps(self.config))

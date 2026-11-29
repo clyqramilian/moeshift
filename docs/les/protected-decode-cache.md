@@ -71,6 +71,8 @@ weights or precision. The half-life is not a measured optimum for every workload
 The protected-slot limit is `min(prefill bank, expert count, 1024) - 15`.
 With the example prefill banks, valid values are 0–497 for Flash Next,
 0–241 for Qwen3.6 and 0–113 for Inkling 2 Mini. Invalid capacities are rejected.
+On a discrete GPU, `LLAMA_MOE_VRAM_EXPERT_MIB` can choose the count from a VRAM budget instead
+(see [HIP expert slots](hip-expert-slots.md#vram-budget-for-expert-slots)).
 
 | Tested quantization | Expert layers | Extra memory per protected slot across layers |
 |---|---:|---:|

@@ -102,6 +102,8 @@ configuration for 16 GB VRAM and 32 GB RAM with every key explained. Differences
   for the host RAM tier and the NVMe reader threads; start the RAM tier at `8192` on a 32 GB PC.
 - `env.LLAMA_MOE_QUIET: 0` prints the expert diagnostics that `tools/moe/bench.py` reads for
   cache hit rate and NVMe bytes per token.
+- `env.LLAMA_MOE_VRAM_EXPERT_MIB` sizes the expert slots in VRAM to a budget instead of
+  `LLAMA_MOE_PROTECTED_SLOTS`. It is off by default.
 
 ## Flash Next with Q8_0 hyper-connections (optional)
 
@@ -176,6 +178,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `env.LLAMA_MOE_QUIET` | `1` suppress expert diagnostics; `0` enables them. |
 | `env.LLAMA_MOE_IO_THREADS` | `4`; parallel expert reads per layer (1–64). Raise it only if the storage serves more concurrent reads. |
 | `env.LLAMA_MOE_RAM_CACHE_MIB` | `0`. Discrete GPUs (HIP/CUDA) only; ignored on Metal. Host RAM tier for experts evicted from VRAM: a hit skips the SSD read. `0` keeps only the minimum staging area (about 0.1 GB). Memory is pinned when the driver allows it, so leave room for the system; on a 32 GB PC start with `8192`. See [HIP expert slots](../docs/les/hip-expert-slots.md). |
+| `env.LLAMA_MOE_VRAM_EXPERT_MIB` | `0` (off). Discrete GPUs (HIP/CUDA) only; ignored on Metal with a log line. Integer `0..1048576` MiB for all expert slots in VRAM (prefill bank + every decode window). Sets the protected slots per layer to the largest count that fits and overrides `LLAMA_MOE_PROTECTED_SLOTS`; requires the same decode window 12 and prefetch depth 3. Clamped to `min(prefill bank, experts, 1024) - 15` slots. Dense weights, KV cache and compute buffers need VRAM too; a warning names this key when less than 1 GiB stays free. See [HIP expert slots](../docs/les/hip-expert-slots.md#vram-budget-for-expert-slots). |
 | `env.LLAMA_MOE_DECODE_HANDOFF` | Unset (`0`). **Experimental.** `1` synchronizes the per-layer Metal/CPU decode handoff with Metal events instead of draining the GPU queue; `2` also polls for the GPU signal, which shortens GPU idle time per layer but keeps one CPU core busy during generation. Measured on Flash Next (M6): `2` about +2.8% generation, `1` no gain. See [decode handoff](../docs/les/decode-handoff.md). |
 
 Use the argument names as CLI overrides (`--ctx-size`, `--threads`, etc.).

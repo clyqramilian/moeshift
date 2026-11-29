@@ -68,6 +68,9 @@ public:
     /// 调用期间不得有 decode 在飞（App：mmproj 卸载后、prefill 前）。
     void prewarm_experts();
 
+    /// Device slots only: warns when little device memory is left after the context is allocated.
+    void check_device_memory() const;
+
 private:
     static void map_custom(
         ggml_tensor * dst,

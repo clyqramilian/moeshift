@@ -21,8 +21,56 @@ llama_moe_tensor_loader::llama_moe_tensor_loader(llama_model_base & model, llama
     // 某个 MoE 层序号对应的总宽度（c_il + K）
     prefill_cap = model.moe_slot_bank_size();
 
-    decode_owner.resize(model.hparams.n_layer);
-    decode_width.resize(model.hparams.n_layer);
+    // family -> (bytes_per_expert -> 层号升序)
+    for (int il = 0; il < (int) model.hparams.n_layer; ++il) {
+        for (int fi = 0; fi < 4; ++fi) {
+            const auto * e = model.moe_experts_entry(family_name(fi, il).c_str());
+            if (e) {
+                groups[fi][{e->type, e->bytes_per_expert}].push_back(il);
+            }
+        }
+    }
+    // Qwen's mixed quantizations can share transient prefill storage. Decode
+    // windows use byte offsets, so different expert strides never overlap.
+    if (shared_prefill) {
+        for (int fi = 0; fi < 4; ++fi) {
+            std::vector<int> members;
+            for (const auto & group : groups[fi]) {
+                members.insert(members.end(), group.second.begin(), group.second.end());
+            }
+            if (members.empty()) continue;
+            std::sort(members.begin(), members.end());
+            const auto * first_entry = model.moe_experts_entry(family_name(fi, members.front()).c_str());
+            const auto group_key = std::make_pair(first_entry->type, first_entry->bytes_per_expert);
+            groups[fi].clear();
+            groups[fi][group_key] = std::move(members);
+        }
+    }
+
+    apply_vram_budget();
+    layout_windows();
+
+    // 组长（真正分配内存的那一层）-> 分配的 slot 数。非组长按 prefill 容量建，
+    // 稍后统一改写成 base 上的 view。
+    for (int fi = 0; fi < 4; ++fi) {
+        for (const auto & kv : groups[fi]) {
+            group_slots[family_name(fi, kv.second.front())] =
+                (group_bytes(fi, kv) + kv.first.second - 1) / kv.first.second;
+        }
+    }
+}
+
+std::string llama_moe_tensor_loader::family_name(int fi, int il) const {
+    static const llm_tensor fam_ids[4] = {
+        LLM_TENSOR_FFN_GATE_UP_EXPS, LLM_TENSOR_FFN_GATE_EXPS,
+        LLM_TENSOR_FFN_UP_EXPS,      LLM_TENSOR_FFN_DOWN_EXPS,
+    };
+    return tn(fam_ids[fi], "weight", model.moe_physical_layer(il)).str();
+}
+
+void llama_moe_tensor_loader::layout_windows() {
+    decode_owner.assign(model.hparams.n_layer, 0);
+    decode_width.assign(model.hparams.n_layer, 0);
     for (int il = 0; il < int(model.hparams.n_layer); ++il) {
         decode_owner[il] = il;
         decode_width[il] = width_of(il);
@@ -44,65 +92,95 @@ llama_moe_tensor_loader::llama_moe_tensor_loader(llama_model_base & model, llama
             }
         }
     }
+}
 
-    const llm_tensor fam_ids[4] = {
-        LLM_TENSOR_FFN_GATE_UP_EXPS, LLM_TENSOR_FFN_GATE_EXPS,
-        LLM_TENSOR_FFN_UP_EXPS,      LLM_TENSOR_FFN_DOWN_EXPS,
-    };
-    const auto name_for_visit = [&](int fi, int il) {
-        return tn(fam_ids[fi], "weight", model.moe_physical_layer(il)).str();
-    };
-    // family -> (bytes_per_expert -> 层号升序)
-    for (int il = 0; il < (int) model.hparams.n_layer; ++il) {
-        for (int fi = 0; fi < 4; ++fi) {
-            const auto * e = model.moe_experts_entry(name_for_visit(fi, il).c_str());
-            if (e) {
-                groups[fi][{e->type, e->bytes_per_expert}].push_back(il);
-            }
-        }
+// Bytes of one family group's base: its prefill bank plus the decode windows of its members.
+size_t llama_moe_tensor_loader::group_bytes(int fi,
+        const std::pair<const std::pair<ggml_type, size_t>, std::vector<int>> & group) const {
+    // 组内各层的宽度可能不同（按层分配），所以要**逐个累加**，不能用
+    // n_members * 单层宽度。
+    size_t max_stride = group.first.second;
+    for (int il : group.second) {
+        max_stride = std::max(max_stride, model.moe_experts_entry(family_name(fi, il).c_str())->bytes_per_expert);
     }
-    // Qwen's mixed quantizations can share transient prefill storage. Decode
-    // windows use byte offsets, so different expert strides never overlap.
-    if (shared_prefill) {
-        for (int fi = 0; fi < 4; ++fi) {
-            std::vector<int> members;
-            for (const auto & group : groups[fi]) {
-                members.insert(members.end(), group.second.begin(), group.second.end());
-            }
-            if (members.empty()) continue;
-            std::sort(members.begin(), members.end());
-            const auto * first_entry = model.moe_experts_entry(name_for_visit(fi, members.front()).c_str());
-            const auto group_key = std::make_pair(first_entry->type, first_entry->bytes_per_expert);
-            groups[fi].clear();
-            groups[fi][group_key] = std::move(members);
-        }
+    size_t bytes = prefill_cap * max_stride;
+    for (int il : group.second) {
+        const auto * e = model.moe_experts_entry(family_name(fi, il).c_str());
+        bytes += decode_width[il] * e->bytes_per_expert;
     }
-    // 组长（真正分配内存的那一层）-> 分配的 slot 数。非组长按 prefill 容量建，
-    // 稍后统一改写成 base 上的 view。
+    if (llm_arch_supports_les(model.arch) && dec_enabled) {
+        size_t stride_sum = 0;
+        for (int il : group.second)
+            stride_sum += model.moe_experts_entry(family_name(fi, il).c_str())->bytes_per_expert;
+        const size_t required = model.hparams.n_expert_used + k_pf;
+        bytes = std::max(bytes, required * stride_sum);
+    }
+    return bytes;
+}
+
+// Expert slot memory of the current layout, rounded to whole slots as allocated.
+size_t llama_moe_tensor_loader::slot_bytes() const {
+    size_t total = 0;
     for (int fi = 0; fi < 4; ++fi) {
         for (const auto & kv : groups[fi]) {
-            // 组内各层的宽度可能不同（按层分配），所以要**逐个累加**，不能用
-            // n_members * 单层宽度。
-            size_t max_stride = kv.first.second;
-            for (int il : kv.second) {
-                max_stride = std::max(max_stride, model.moe_experts_entry(name_for_visit(fi, il).c_str())->bytes_per_expert);
-            }
-            size_t bytes = prefill_cap * max_stride;
-            for (int il : kv.second) {
-                const auto * e = model.moe_experts_entry(name_for_visit(fi, il).c_str());
-                bytes += decode_width[il] * e->bytes_per_expert;
-            }
-            if (llm_arch_supports_les(model.arch) && dec_enabled) {
-                size_t stride_sum = 0;
-                for (int il : kv.second)
-                    stride_sum += model.moe_experts_entry(name_for_visit(fi, il).c_str())->bytes_per_expert;
-                const size_t required = model.hparams.n_expert_used + k_pf;
-                bytes = std::max(bytes, required * stride_sum);
-            }
-            group_slots[name_for_visit(fi, kv.second.front())] =
-                (bytes + kv.first.second - 1) / kv.first.second;
+            const size_t stride = kv.first.second;
+            total += (group_bytes(fi, kv) + stride - 1) / stride * stride;
         }
     }
+    return total;
+}
+
+// LLAMA_MOE_VRAM_EXPERT_MIB sizes the protected group so that the prefill bank and all decode
+// windows fit the budget (docs/les/hip-expert-slots.md). Only for slots in device memory.
+void llama_moe_tensor_loader::apply_vram_budget() {
+    const size_t mib = les_parse_vram_expert_mib(std::getenv("LLAMA_MOE_VRAM_EXPERT_MIB"));
+    if (mib == 0) {
+        return;
+    }
+#ifdef GGML_USE_METAL
+    LLAMA_LOG_INFO("%s: LLAMA_MOE_VRAM_EXPERT_MIB is ignored on Metal (unified memory); "
+                   "LLAMA_MOE_PROTECTED_SLOTS applies\n", __func__);
+    return;
+#else
+    // Mirrors create_tensor_own_alloc(): slots use the buffer type of the layer's device.
+    bool device_memory = false, host_memory = false;
+    for (int fi = 0; fi < 4; ++fi) {
+        for (const auto & kv : groups[fi]) {
+            for (int il : kv.second) {
+                ggml_backend_dev_t dev = model.dev_layer(model.weight_layer_slot(model.moe_physical_layer(il)));
+                (dev && !ggml_backend_buft_is_host(ggml_backend_dev_buffer_type(dev)) ? device_memory : host_memory) = true;
+            }
+        }
+    }
+    bool protected_layers = false;
+    for (int il = 0; il < int(model.hparams.n_layer); ++il) protected_layers = protected_layers || protected_cache_on(il);
+    if (!device_memory || host_memory || !protected_layers) {
+        LLAMA_LOG_INFO("%s: LLAMA_MOE_VRAM_EXPERT_MIB is ignored: %s; LLAMA_MOE_PROTECTED_SLOTS applies\n", __func__,
+                       !device_memory || host_memory ? "expert slots are not all in device memory"
+                           : "the protected cache is off (it needs decode window 12, prefetch depth 3 and the adaptive bank)");
+        return;
+    }
+    const int maximum = protected_maximum();
+    const les_budget_fit fit = les_fit_protected_slots(mib << 20, maximum, [&](int slots) {
+        protected_override = slots;
+        layout_windows();
+        return slot_bytes();
+    });
+    protected_override = fit.slots;
+    const double fit_mib = fit.bytes / 1024.0 / 1024.0;
+    if (fit.below_minimum) {
+        LLAMA_LOG_WARN("%s: LLAMA_MOE_VRAM_EXPERT_MIB=%zu is below the minimum expert slot memory of %.0f MiB "
+                       "(prefill bank + 15 slots per window); using 0 protected slots\n", __func__, mib, fit_mib);
+    } else if (fit.at_maximum) {
+        LLAMA_LOG_INFO("%s: LLAMA_MOE_VRAM_EXPERT_MIB=%zu: %d protected slots per window, %.0f MiB; clamped to the "
+                       "limit min(prefill bank %lld, experts %lld, 1024) - 15 = %d%s\n", __func__, mib, fit.slots, fit_mib,
+                       (long long) prefill_cap, (long long) model.hparams.n_expert, maximum,
+                       int64_t(maximum) + 15 >= int64_t(model.hparams.n_expert) ? " (every expert of every layer resident)" : "");
+    } else {
+        LLAMA_LOG_INFO("%s: LLAMA_MOE_VRAM_EXPERT_MIB=%zu: %d protected slots per window (overrides "
+                       "LLAMA_MOE_PROTECTED_SLOTS), expert slots %.0f MiB\n", __func__, mib, fit.slots, fit_mib);
+    }
+#endif
 }
 
 ggml_tensor * llama_moe_tensor_loader::create(const LLM_TN_IMPL & tensor_name,

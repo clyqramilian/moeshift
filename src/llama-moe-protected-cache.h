@@ -25,6 +25,46 @@ inline int les_protected_slots(int maximum) {
     return slots;
 }
 
+// LLAMA_MOE_VRAM_EXPERT_MIB: expert slot budget in MiB for device-memory slots; 0 or unset = off.
+inline size_t les_parse_vram_expert_mib(const char * value) {
+    if (!value || !*value) return 0;
+    char * end = nullptr;
+    const unsigned long long mib = *value >= '0' && *value <= '9' ? std::strtoull(value, &end, 10) : 0;
+    if (!end || *end || mib > (1ULL << 20))
+        throw std::invalid_argument("LLAMA_MOE_VRAM_EXPERT_MIB must be an integer in 0..1048576");
+    return size_t(mib);
+}
+
+struct les_budget_fit {
+    int slots = 0;              // protected slots per layer or shared window
+    size_t bytes = 0;           // expert slot bytes at that count
+    bool at_maximum = false;    // the budget allows more than the per-layer limit
+    bool below_minimum = false; // even 0 protected slots exceed the budget
+};
+
+// Largest protected-slot count in [0, maximum] whose expert slot bytes fit `budget`.
+// `bytes_for(slots)` must not decrease as `slots` grows.
+template <typename F>
+les_budget_fit les_fit_protected_slots(size_t budget, int maximum, const F & bytes_for) {
+    les_budget_fit fit;
+    maximum = std::max(0, maximum);
+    fit.bytes = bytes_for(0);
+    if (fit.bytes > budget) {
+        fit.below_minimum = true;
+        return fit;
+    }
+    int lo = 0, hi = maximum;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (bytes_for(mid) <= budget) lo = mid;
+        else hi = mid - 1;
+    }
+    fit.slots = lo;
+    fit.bytes = bytes_for(lo);
+    fit.at_maximum = lo == maximum;
+    return fit;
+}
+
 // Logical ownership changes; expert bytes and tensor addresses never move.
 struct les_protected_cache {
     int recent_limit = 0;

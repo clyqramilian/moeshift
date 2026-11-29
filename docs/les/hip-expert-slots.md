@@ -74,8 +74,8 @@ were stripped from the GGUF (`create_expert_tensor_from_manifest`) used to
 require `alloc_only`; they now fall back to the same device buffer type. With
 `no-mmap: true` (all presets) there is no file mapping to avoid.
 
-The VRAM budget is set by the existing configuration keys; there is no new
-slot-count knob:
+The slot counts come from the existing configuration keys, or from
+`LLAMA_MOE_VRAM_EXPERT_MIB` (see [VRAM budget](#vram-budget-for-expert-slots)):
 
 ```text
 VRAM(experts) = prefill_bank x bytes_per_expert_layer                 (shared by all layers)
@@ -93,6 +93,39 @@ KV cache and compute buffers also need VRAM, and they have not been measured
 on this card. Start with the preset (`LLAMA_MOE_PROTECTED_SLOTS: 24`) and raise
 it only while VRAM stays below about 14 GB in Task Manager; see
 [risks](#risks-to-watch-on-real-hardware).
+
+### VRAM budget for expert slots
+
+The protected-slot count was chosen for Apple unified memory, where every slot competes with the
+rest of the system. On a 16 GB card most VRAM then stays unused. `LLAMA_MOE_VRAM_EXPERT_MIB`
+(model `env`, MiB, `0` or unset = off) inverts the formula above: the tensor loader
+(`llama_moe_tensor_loader::apply_vram_budget`) picks the largest protected count per layer whose
+expert slot memory, prefill bank plus every decode window as actually allocated, fits the budget.
+It overrides `LLAMA_MOE_PROTECTED_SLOTS` and logs the count and MiB at load.
+
+- Limits: the count is clamped to the protected-slot limit `min(prefill bank, experts, 1024) - 15`
+  (241 for Qwen3.6 with a 256 bank, 497 for Flash Next with 512); the log says so. At that limit a
+  window holds every expert of its layer. A budget below the fixed part (prefill bank + 15 slots
+  per window) gives 0 protected slots and a warning.
+- Inkling 2 Mini: visits to a looped block share one window whose width is the sum of the visits'
+  widths, capped at `min(prefill bank, experts, 1024)`. The budget uses the same layout, so the
+  protected count applies per visit; once the looped windows reach the cap, more slots only widen
+  the blocks visited once.
+- Ignored with one log line on Metal, when the slots are not all in device memory, or when the
+  protected cache is off (it needs decode window 12, prefetch depth 3 and the server's adaptive
+  bank; the router enforces the first two).
+- After the context is allocated, a warning naming the key appears when the device reports less
+  than 1 GiB free. It does not fail the load.
+
+Dense weights, KV cache and compute buffers are not part of the budget. Starting points on a
+16 GB card, from the per-layer bytes above (prefill bank kept in VRAM, not measured):
+
+| Model | Fixed part | Per protected slot | 8192 MiB | 10240 MiB |
+|---|---:|---:|---:|---:|
+| Qwen3.6 UD Q6_K XL, bank 256 | 2324 MiB | 108.6 MiB | 54 slots | 72 slots |
+| Flash Next IQ3_XXS, bank 512 | 2052 MiB | 79.9 MiB | 76 slots | 102 slots |
+
+Raise the budget while Task Manager's dedicated GPU memory stays below about 14 GB.
 
 On a discrete GPU the adaptive phase switch keeps the whole allocation; it
 only resets the slot maps (VRAM pages cannot be released per range the way
@@ -197,6 +230,7 @@ All in the model's `env` object (the existing tuning mechanism):
 | `LLAMA_MOE_DECODE_WINDOW`, `LLAMA_MOE_PROTECTED_SLOTS`, `args.moe-prefill-bank` | VRAM slot counts (see table above). Unchanged meaning. |
 | `LLAMA_MOE_RAM_CACHE_MIB` | **New.** RAM tier size in MiB; `0` = staging minimum only. Ignored on Metal. |
 | `LLAMA_MOE_IO_THREADS` | Existing (default 4, 1–64). Parallel expert reads per layer; now accepted in the JSON config. |
+| `LLAMA_MOE_VRAM_EXPERT_MIB` | **New.** Budget in MiB for all expert slots in VRAM; sets the protected count. `0` = off. Ignored on Metal. |
 
 ## 4. Architectures
 

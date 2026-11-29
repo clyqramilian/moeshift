@@ -2794,6 +2794,24 @@ void llama_moe_slot_runtime::prewarm_experts() {
     pimpl->prewarm_experts();
 }
 
+void llama_moe_slot_runtime::check_device_memory() const {
+    if (!pimpl->uploader) {
+        return;
+    }
+    size_t free = 0, total = 0;
+    ggml_backend_dev_memory(pimpl->uploader->device(), &free, &total);
+    constexpr size_t margin = size_t(1) << 30;
+    if (total > 0 && free < margin) {
+        LLAMA_LOG_WARN("%s: only %.0f of %.0f MiB free on %s after allocating expert slots, weights, KV cache and "
+                       "compute buffers; lower LLAMA_MOE_VRAM_EXPERT_MIB (or LLAMA_MOE_PROTECTED_SLOTS) or ctx-size "
+                       "if allocations fail or the driver pages device memory to system RAM\n", __func__,
+                       impl::mib_of(free), impl::mib_of(total), ggml_backend_dev_name(pimpl->uploader->device()));
+    } else {
+        moe_log("device memory: %.0f of %.0f MiB free on %s after allocation", impl::mib_of(free), impl::mib_of(total),
+                ggml_backend_dev_name(pimpl->uploader->device()));
+    }
+}
+
 llama_moe_slot_runtime::counters llama_moe_slot_runtime::counters_snapshot() const {
     counters c;
     c.process  = pimpl->process_ns.load(std::memory_order_relaxed);

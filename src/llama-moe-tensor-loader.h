@@ -24,14 +24,27 @@ private:
     std::vector<int64_t> decode_width;
     std::map<std::pair<ggml_type, size_t>, std::vector<int>> groups[4];
     std::map<std::string, int64_t> group_slots;
-    int64_t width_of(int il) const {
-        if (!dec_enabled || il < 0 || il >= (int) layer_c.size()) return 0;
+    int protected_override = -1; // set by LLAMA_MOE_VRAM_EXPERT_MIB; -1 = LLAMA_MOE_PROTECTED_SLOTS
+    std::string family_name(int fi, int il) const;
+    void layout_windows();
+    size_t group_bytes(int fi, const std::pair<const std::pair<ggml_type, size_t>, std::vector<int>> & group) const;
+    size_t slot_bytes() const;
+    void apply_vram_budget();
+    int protected_maximum() const {
+        return int(std::min<int64_t>({prefill_cap, model.hparams.n_expert, 1024})) - 15;
+    }
+    bool protected_cache_on(int il) const {
+        if (!dec_enabled || il < 0 || il >= (int) layer_c.size()) return false;
         const char * unified = std::getenv("LLAMA_MOE_PREFETCH_UNIFIED");
-        const bool protected_cache = llm_arch_supports_les(model.arch) &&
+        return llm_arch_supports_les(model.arch) &&
             std::getenv("LLAMA_LES_DECODE_BANK") && layer_c[il] == 12 && k_pf == 3 &&
             !(unified && *unified == '0');
-        const int maximum = int(std::min<int64_t>({prefill_cap, model.hparams.n_expert, 1024})) - 15;
-        return layer_c[il] + k_pf + (protected_cache ? les_protected_slots(maximum) : 0);
+    }
+    int64_t width_of(int il) const {
+        if (!dec_enabled || il < 0 || il >= (int) layer_c.size()) return 0;
+        const int protected_slots = !protected_cache_on(il) ? 0
+            : protected_override >= 0 ? protected_override : les_protected_slots(protected_maximum());
+        return layer_c[il] + k_pf + protected_slots;
     }
     int64_t slots_for(const LLM_TN_IMPL & name) const {
         const auto it = group_slots.find(name.str());
