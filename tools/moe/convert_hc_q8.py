@@ -3,7 +3,8 @@
 
 MoEShift reads routed experts from the prepared expert files, never from the GGUF, so the new
 first shard leaves the expert tensors out (`split.tensors.count` is adjusted). The second shard
-is symlinked from the source folder and the prepared experts are reused unchanged.
+is symlinked from the source folder (hard-linked on Windows without symlink rights) and the
+prepared experts are reused unchanged.
 
 The four per-layer hyper-connection matrices (`blk.N.hc_{attn,ffn}_{up,down}.weight`) are BF16 in
 the GSQ-RCO GGUF and are read for every generated token. Q8_0 halves that traffic. All other
@@ -16,6 +17,7 @@ tensors, which gives a small first shard equivalent to the original. The source 
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -79,9 +81,17 @@ def main() -> int:
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
-    (out_dir / SHARD2).symlink_to(src_dir / SHARD2)
+    linked = "symlinked"
+    try:
+        (out_dir / SHARD2).symlink_to(src_dir / SHARD2)
+    except OSError:
+        if os.name != "nt":
+            raise
+        # Windows symlinks need Developer Mode or administrator rights; a hard link needs the same volume.
+        os.link(src_dir / SHARD2, out_dir / SHARD2)
+        linked = "hard-linked"
     print(f"converted {converted} hyper-connection tensors to Q8_0, dropped {dropped} expert tensors")
-    print(f"{out_dir / SHARD1}: {(out_dir / SHARD1).stat().st_size / 1e9:.2f} GB; {SHARD2} symlinked")
+    print(f"{out_dir / SHARD1}: {(out_dir / SHARD1).stat().st_size / 1e9:.2f} GB; {SHARD2} {linked}")
     return 0
 
 
