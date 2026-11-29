@@ -374,13 +374,33 @@ messages):
   against brute force (`test-les-protected-cache`); the pageable tier with
   pinned staging, LRFU eviction against directly computed decayed scores,
   prompt reads at the cold end and `preload` (`test-les-expert-upload`);
-  `tests/test-moeshift-hotness.py`; router checks for the new keys. The
-  budget, `prewarm_ram_tier` and the unbuffered default only run with device
-  slots and have not run at all.
+  `tests/test-moeshift-hotness.py`; router checks for the new keys.
+
+- End to end, committed: `tests/test-moeshift-e2e.py BUILD_DIR` generates tiny
+  seeded `qwen35moe`, `qwen4exp` and `inkling2_loop` models
+  (`tests/moe-fixtures/make-tiny-moe.py`, F32 and Q8_0 experts on alternate
+  layers), prepares and verifies their experts and requires 49 greedy tokens
+  identical to plain GGUF loading for every configuration: windows, prefetch
+  and protected slots on and off, RAM tier 0, 1 and 64 MiB, VRAM budget below
+  the minimum, partial and clamped, 1 and 8 I/O threads,
+  `LLAMA_MOE_F_NOCACHE=1`, a sweep, `hotness.py` and a prewarm into the windows
+  and the RAM tier, and a worker serving three requests (prompts A, B, A). It
+  checks the `total[]` counters (decode steps, routed experts, tier hits plus
+  misses equal installs, the repeated prompt reads nothing with a large tier)
+  and that `LLAMA_MOE_SKIP_READ=1` changes the text. Without a GPU the device
+  path runs on the CPU backend through the test-only switch
+  `LLAMA_MOE_DEBUG_FORCE_UPLOAD=1` (`les_debug_force_upload`: host slots count
+  as device slots; not a configuration key, ignored on Metal). It found the
+  prewarm crash with protected slots fixed in "Admit prewarmed decode slots
+  into the protected cache groups". On macOS the same script compares Metal
+  output with plain loading and skips the forced cases.
 
 Not tested: anything on Windows, HIP, an AMD GPU or with a real model;
-quantized expert types; prefetch hits (random synthetic weights make the
-predictions miss); `hipHostMalloc` behavior for multi-GB allocations on
+the sector-aligned read path of unbuffered Windows handles (on Linux
+`LLAMA_MOE_F_NOCACHE` does nothing); real host-to-device copies and pinned
+staging (the CPU copy backend has no pinned memory, so the log says
+"pageable, pinning failed"); prefetch hits (random synthetic weights make
+the predictions miss); `hipHostMalloc` behavior for multi-GB allocations on
 Windows; throughput.
 
 ## Risks to watch on real hardware
