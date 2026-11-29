@@ -217,11 +217,12 @@ Checked in a Linux container (no Windows, no AMD GPU):
   and worker-mode argument parsing run.
 - The Windows changes to the router and worker leave the Linux preprocessed source of
   `server-les-router.cpp` and `server-les.cpp` byte-identical, so the POSIX path is unchanged.
-- mingw-w64 (GCC 13) cross-compile of the `moeshift` target for Windows. All server sources compile.
-  The remaining failures are the POSIX expert I/O in `src/llama-moe-slot.cpp` and
-  `src/llama-ssd-rows.cpp` (being ported separately), plus two mingw header gaps in upstream
-  code (`THREAD_POWER_THROTTLING_STATE`, `pid_t` in `tools/omni`) that do not apply to the
-  Windows SDK headers used with MSVC/clang.
+- mingw-w64 (GCC 13) cross-build of the CPU-only `moeshift`, `test-pio` and
+  `test-les-expert-upload` targets for Windows, including the platform I/O layer and the device
+  expert slots: everything compiles and links. Two mingw header gaps in upstream code
+  (`THREAD_POWER_THROTTLING_STATE` in `ggml-cpu.c`, the `pid_t` typedef in `tools/omni`) had to be
+  patched out locally for that check; they do not apply to the Windows SDK headers used with
+  the HIP SDK's clang or MSVC. The resulting `.exe` files were not run.
 - `CMakePresets.json` parses with CMake 3.28; the HIP preset is hidden on non-Windows hosts.
 
 Not verified:
