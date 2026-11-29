@@ -180,7 +180,13 @@ int main(int argc, char ** argv) {
     // Both ordinary and SSD profiles serve one inference at a time.
     params.n_parallel = 1;
     params.hostname = "127.0.0.1";
+#ifdef LLAMA_LES_METAL_KEEPALIVE
     setenv("LLAMA_MOE_F_NOCACHE", "0", 1);
+#else
+    // Discrete GPUs keep expert spans in the RAM tier; the OS file cache would hold them a second
+    // time. Windows reads through the unbuffered handle; Linux ignores the switch.
+    setenv("LLAMA_MOE_F_NOCACHE", "1", 1);
+#endif
 
     params.speculative = {};
     const bool streaming_experts = !params.moe_experts.empty();

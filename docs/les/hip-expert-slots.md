@@ -214,6 +214,19 @@ a 2.85 MB Qwen3.6 span, not measured), keeps the DMA at pinned speed, and
 gives each upload a buffer that can later carry an event, so the tier entry
 is free as soon as the `memcpy` is done ([follow-up 1](#follow-ups)).
 
+**OS file cache.** On builds without Metal the worker sets
+`LLAMA_MOE_F_NOCACHE=1` (`tools/server/server-les.cpp`; Metal keeps `0`), so
+expert files are opened with the cache bypass: on Windows reads use the
+unbuffered handle and land directly in the 4 KiB-aligned tier entry; on Linux
+the switch does nothing. Without it every span would sit in RAM twice, once in
+the Windows file cache and once in the tier. What else reads the switch:
+`fd_for` applies it when a file is opened; the `auto` mode that flips it per
+phase is not used; the prefill read pipeline and parking are macOS-only; dense
+GGUF weights are loaded by other code and are not affected. The cost: prompt
+reads of experts the tier does not hold come from the SSD every time instead
+of possibly from the file cache. The key is not in the JSON allowlist, so the
+default cannot be changed per model.
+
 All existing writers go through `read_experts_directv`, so the demand path,
 the prefetch worker and prewarm need no other change. `copy_from_loop_cache`
 (Inkling peer copy) is skipped on the device path: the shared RAM entry makes
