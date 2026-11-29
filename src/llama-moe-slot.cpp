@@ -613,7 +613,8 @@ struct llama_moe_slot_runtime::impl {
     uint64_t miss_pos_steps = 0;
     uint64_t miss_per_layer_steps = 0;
     int64_t last_process_ns = 0;
-    uint64_t last_flush_idx = 0;
+    // Last flushed step per kind: decode steps and prefill ubatches are counted separately.
+    uint64_t last_flush_idx[2] = {};
     // 预读诊断字段的增量基线，见 flush_ubatch。
     uint64_t last_arm_skipped = 0;
     uint64_t last_wait_count = 0;
@@ -2264,8 +2265,9 @@ install_timing start_demand(
         // 这些计数器只在 flush 时前进，而 flush 受 should_log_ubatch 节流。
         // 所以必须把「本次 flush 覆盖了多少步」一起打出来，否则消费方会把
         // 多步累计当成单步值（实测虚报过 24 倍）。`span=` 就是干这个的。
-        const uint64_t span = idx > last_flush_idx ? idx - last_flush_idx : 1;
-        last_flush_idx = idx;
+        uint64_t & last_idx = last_flush_idx[cur.n_tokens <= 1 ? 0 : 1];
+        const uint64_t span = idx > last_idx ? idx - last_idx : 1;
+        last_idx = idx;
         const double wall_s = cur.wall_ns / 1e9;
         const double mibs = wall_s > 0.0 ? (cur.bytes / (1024.0 * 1024.0)) / wall_s : 0.0;
         const double uniq = cur.n_layers > 0 ? (double) cur.unique_sum / (double) cur.n_layers : 0.0;
