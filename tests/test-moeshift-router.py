@@ -363,6 +363,31 @@ class RouterTest(RouterFixture):
         self.restart()
         self.assertEqual(self.infer("a")["env"]["LLAMA_MOE_VRAM_EXPERT_MIB"], "0")
 
+    def test_expert_files_resolve_relative_to_config(self):
+        self.stop()
+        (self.root / "profiles").mkdir()
+        (self.root / "profiles" / "hot.txt").write_text("1,2\n")
+        self.config["models"]["a"]["env"].update(LLAMA_MOE_PREWARM="profiles/hot.txt",
+                                                 LLAMA_MOE_SWEEP="profiles/sweep.txt")
+        self.restart()
+        env = self.infer("a")["env"]
+        self.assertEqual(env["LLAMA_MOE_PREWARM"], str(self.root / "profiles" / "hot.txt"))
+        self.assertEqual(env["LLAMA_MOE_SWEEP"], str(self.root / "profiles" / "sweep.txt"))
+        self.stop()
+        env = self.config["models"]["a"]["env"]
+        for key, value, message in (
+                ("LLAMA_MOE_PREWARM", "profiles/missing.txt", b"LLAMA_MOE_PREWARM file does not exist"),
+                ("LLAMA_MOE_PREWARM", "profiles", b"LLAMA_MOE_PREWARM file does not exist"),
+                ("LLAMA_MOE_PREWARM", 3, b"File paths must be strings"),
+                ("LLAMA_MOE_SWEEP", "missing/sweep.txt", b"LLAMA_MOE_SWEEP must name a file in an existing directory"),
+                ("LLAMA_MOE_SWEEP", "profiles", b"LLAMA_MOE_SWEEP must name a file in an existing directory")):
+            with self.subTest(key=key, value=value):
+                self.rejected(dict(env, **{key: value}), message)
+        # Absolute paths stay as they are.
+        self.config["models"]["a"]["env"]["LLAMA_MOE_PREWARM"] = str(self.root / "profiles" / "hot.txt")
+        self.restart()
+        self.assertEqual(self.infer("a")["env"]["LLAMA_MOE_PREWARM"], str(self.root / "profiles" / "hot.txt"))
+
     def test_host_and_port_default(self):
         del self.config["host"], self.config["port"]
         self.path.write_text(json.dumps(self.config))

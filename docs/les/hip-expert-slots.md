@@ -221,6 +221,32 @@ decode slots are Metal buffers in a Metal build. Otherwise:
 On Metal `resident_missing_decode()` is always true, so the graph and
 `process()` behave exactly as before.
 
+### Warm start from a usage profile
+
+`LLAMA_MOE_SWEEP=<path>` (existing) writes every decode step's routed experts per layer
+(`L<layer> E:<ids> P:<predicted>`). `tools/moe/hotness.py` counts them over one or more dumps and
+writes a table for `LLAMA_MOE_PREWARM=<path>` (existing): one line per layer, most used experts
+first, `-` for a layer without records. Routing does not depend on the hardware, so the dump can
+come from the Mac or the PC.
+
+1. Set `"LLAMA_MOE_SWEEP": "sweep.txt"`, run representative prompts, stop the server.
+2. `python tools/moe/hotness.py sweep.txt --out prewarm.txt` (prints 50/80/95% coverage per layer).
+3. Set `"LLAMA_MOE_PREWARM": "prewarm.txt"` and remove the sweep key.
+
+At each switch from prompt processing to generation the existing prewarm loads the first ids of
+each layer into its decode window (window minus 3 prefetch slots; reads pass through the RAM
+tier). With device slots it then loads the ids that did not fit into the RAM tier
+(`prewarm_ram_tier`, `les_expert_uploader::preload`): once per worker, ranked across layers
+(every layer's next id before any layer's following one), until the tier is full except its
+staging entries (`4 x LLAMA_MOE_IO_THREADS + 16`). They are inserted best-ranked last, so those
+are the most recently used entries, and are not counted as tier hits or misses. With
+`LLAMA_MOE_QUIET: 0` the log reports the VRAM and RAM counts, bytes and wall time.
+On Inkling, visits that share a window share one table entry (merged in visit order).
+
+Limits: the RAM part is loaded only once because the tier is plain LRU and prompt processing
+reads pass through it (risk 5): a long prompt displaces much of it, and afterwards the tier
+follows real demand. Metal is unchanged (no RAM tier).
+
 ## 3. Configuration keys
 
 All in the model's `env` object (the existing tuning mechanism):
@@ -231,6 +257,7 @@ All in the model's `env` object (the existing tuning mechanism):
 | `LLAMA_MOE_RAM_CACHE_MIB` | **New.** RAM tier size in MiB; `0` = staging minimum only. Ignored on Metal. |
 | `LLAMA_MOE_IO_THREADS` | Existing (default 4, 1–64). Parallel expert reads per layer; now accepted in the JSON config. |
 | `LLAMA_MOE_VRAM_EXPERT_MIB` | **New.** Budget in MiB for all expert slots in VRAM; sets the protected count. `0` = off. Ignored on Metal. |
+| `LLAMA_MOE_PREWARM`, `LLAMA_MOE_SWEEP` | Existing, now accepted in the JSON config (paths relative to it). Prewarm overflow fills the RAM tier on discrete GPUs. |
 
 ## 4. Architectures
 

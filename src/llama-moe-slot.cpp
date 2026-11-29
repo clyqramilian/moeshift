@@ -1004,6 +1004,7 @@ install_timing start_demand(
         // Every concurrent reader pins one entry: demand and prefetch helpers, plus slack.
         const size_t min_entries = 4 * (size_t) moe_ssd_io_threads() + 16;
         uploader = std::make_unique<les_expert_uploader>(dev, max_span, ram_cache_bytes(), min_entries);
+        ram_min_entries = min_entries;
         moe_log("device slots on %s: RAM tier %zu entries x %.2f MiB = %.0f MiB (%s), copy backend ready",
                 ggml_backend_dev_name(dev), uploader->entries(), mib_of(uploader->entry_bytes()),
                 mib_of(uploader->pool_bytes()), uploader->pinned() ? "pinned" : "pageable");
@@ -1364,6 +1365,91 @@ install_timing start_demand(
                 "(%d 线程，缓存区)",
                 n_req, n, (int) n_read.load(), n_pub,
                 (double) n_bytes.load() / (1024.0 * 1024.0), ms_of(now_ns() - t0), n_th);
+        prewarm_ram_tier(n_pub);
+    }
+
+    /// Device slots: the ids beyond each layer's VRAM cache region go into the RAM tier, once per
+    /// context (the first prewarm). Ranked across layers (every layer's next id before any layer's
+    /// following one) until the tier is full except its staging minimum; loaded best-ranked last,
+    /// so those become the most recently used entries. Later the tier follows demand (plain LRU).
+    void prewarm_ram_tier(size_t n_vram) {
+        if (!uploader || prewarm_ram_done) {
+            return;
+        }
+        prewarm_ram_done = true;
+        const int64_t t0 = now_ns();
+        const size_t budget = uploader->entries() > ram_min_entries ? uploader->entries() - ram_min_entries : 0;
+        std::vector<size_t> next(layers.size(), 0);
+        size_t n_beyond = 0;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const auto & st = layers[il];
+            const size_t n_ids = il < prewarm_table.size() && st.enabled ? prewarm_table[il].size() : 0;
+            // Same cache region as claim_slot_in_window(cache_only = true).
+            const int32_t w_il = st.window_width > 0 ? st.window_width : (decode_window + prefetch_slots);
+            next[il] = std::min(n_ids, (size_t) std::max<int32_t>(1, w_il - prefetch_slots));
+            n_beyond += n_ids - next[il];
+        }
+        struct item { int layer; int32_t expert; };
+        std::vector<item> q;
+        for (bool more = true; more && q.size() < budget;) {
+            more = false;
+            for (size_t il = 0; il < layers.size() && q.size() < budget; ++il) {
+                if (il < prewarm_table.size() && next[il] < prewarm_table[il].size()) {
+                    q.push_back({ (int) il, prewarm_table[il][next[il]++] });
+                    more = true;
+                }
+            }
+        }
+        if (q.empty()) {
+            if (n_beyond > 0) {
+                moe_log("prewarm: VRAM windows %zu, RAM tier 0 of %zu ids beyond them (no room above its %zu staging entries)",
+                        n_vram, n_beyond, ram_min_entries);
+            }
+            return;
+        }
+        std::reverse(q.begin(), q.end());
+        const int n = (int) q.size();
+        const int n_th = std::max(1, std::min(moe_ssd_io_threads(), n));
+        std::atomic<int> next_item{0}, n_read{0}, n_failed{0};
+        std::atomic<int64_t> n_bytes{0};
+        auto load = [&]() {
+            for (;;) {
+                const int i = next_item.fetch_add(1, std::memory_order_relaxed);
+                if (i >= n) {
+                    break;
+                }
+                const layer_state & st = layers[(size_t) q[(size_t) i].layer];
+                const bool dec = !st.dec_bindings.empty();
+                const std::vector<binding> & bindings = dec ? st.dec_bindings : st.bindings;
+                const std::string & path = dec ? st.dec_pack_path : st.pack_path;
+                const size_t base = dec ? st.dec_pack_base : st.pack_base;
+                const size_t offset = base + (size_t) q[(size_t) i].expert * (dec ? st.dec_pack_stride : st.pack_stride);
+                const size_t span = pack_span(bindings, base);
+                try {
+                    const llama_pio_file fd = fd_for(path);
+                    if (uploader->preload(file_id(path), offset, span, [&](uint8_t * entry, size_t capacity) {
+                            return read_span_aligned(fd, offset, span, entry, capacity);
+                        })) {
+                        n_read.fetch_add(1, std::memory_order_relaxed);
+                        n_bytes.fetch_add((int64_t) span, std::memory_order_relaxed);
+                    }
+                } catch (const std::exception &) {
+                    n_failed.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        };
+        std::vector<std::thread> threads;
+        for (int t = 1; t < n_th; ++t) {
+            threads.emplace_back(load);
+        }
+        load();
+        for (auto & thread : threads) {
+            thread.join();
+        }
+        moe_log("prewarm: VRAM windows %zu, RAM tier %d of %zu ids beyond them (read %d, already held %d, failed %d), "
+                "%.1f MiB, budget %zu of %zu entries, wall=%.1f ms",
+                n_vram, n, n_beyond, n_read.load(), n - n_read.load() - n_failed.load(), n_failed.load(),
+                mib_of((size_t) n_bytes.load()), budget, uploader->entries(), ms_of(now_ns() - t0));
     }
 
     /// 阶段切换（prefill → decode）时用预热落位记录**重新发布**映射。
@@ -2416,6 +2502,8 @@ install_timing start_demand(
     io_stats stats;
     // Discrete GPUs: slots in device memory, filled through a host RAM tier (docs/les/hip-expert-slots.md).
     std::unique_ptr<les_expert_uploader> uploader;
+    size_t ram_min_entries = 0;      // RAM tier entries kept for concurrent reads (staging)
+    bool prewarm_ram_done = false;   // the RAM tier part of the prewarm table is loaded once
     std::unordered_map<std::string, uint32_t> file_ids;
     // Metal resident/missing decode with asynchronous demand reads. Off when slots need uploads.
     bool resident_missing = false;

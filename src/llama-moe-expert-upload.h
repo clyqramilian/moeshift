@@ -44,6 +44,11 @@ public:
                  const les_upload_family * families, int n_families, int32_t slot,
                  const read_fn & read);
 
+    // Loads the span into the RAM tier without uploading it (prewarm beyond the VRAM windows).
+    // Returns true when it was read, false when the tier already held it. The access is not
+    // counted in tier_hits() or tier_misses(); it becomes the most recently used entry. Thread-safe.
+    bool preload(uint32_t file, uint64_t offset, size_t span, const read_fn & read);
+
     ggml_backend_dev_t device() const { return dev; }
     size_t entries() const { return tier.capacity(); }
     size_t entry_bytes() const { return tier.entry_size(); }
@@ -54,6 +59,7 @@ public:
     uint64_t uploaded_bytes() const { return n_uploaded.load(std::memory_order_relaxed); }
 
 private:
+    les_host_tier::ref load(uint32_t file, uint64_t offset, size_t span, const read_fn & read, bool counted);
     void upload(const uint8_t * span, const les_upload_family * families, int n_families, int32_t slot);
 
     ggml_backend_dev_t dev = nullptr;

@@ -271,11 +271,109 @@ static void test_slot_map_upload() {
     ggml_backend_free(backend);
 }
 
+// Prewarm beyond the VRAM windows: load into the RAM tier without an upload or hit/miss accounting.
+static void test_preload() {
+    {
+        std::vector<uint8_t> memory(2 * 16);
+        les_host_tier tier;
+        tier.init(memory.data(), 16, 2);
+        auto ref = tier.acquire({ 0, 1 }, false);
+        assert(!ref.hit);
+        tier.publish(ref.index, 0);
+        tier.release(ref.index);
+        ref = tier.acquire({ 0, 1 }, false);
+        assert(ref.hit);
+        tier.release(ref.index);
+        assert(tier.hits() == 0 && tier.misses() == 0);
+        ref = tier.acquire({ 0, 1 });
+        assert(ref.hit && tier.hits() == 1);
+        tier.release(ref.index);
+    }
+
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_t backend = ggml_backend_dev_init(cpu, nullptr);
+    assert(backend);
+    synthetic_experts experts;
+    ggml_init_params params = { 3 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    les_upload_family families[3];
+    for (int f = 0; f < 3; ++f) {
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (int64_t) synthetic_experts::family_bytes[f], 4);
+        families[f] = { t, experts.family_offset(f), synthetic_experts::family_bytes[f] };
+    }
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    assert(buffer);
+
+    les_expert_uploader uploader(cpu, experts.span(), 0, 6);
+    auto offset_of = [&](int32_t expert) { return synthetic_experts::base + (uint64_t) expert * experts.stride; };
+    auto reader = [&](uint64_t offset) {
+        return [&experts, offset](uint8_t * entry, size_t capacity) {
+            return experts.read(offset, entry, experts.span(), capacity);
+        };
+    };
+    auto preload = [&](int32_t expert) {
+        return uploader.preload(0, offset_of(expert), experts.span(), reader(offset_of(expert)));
+    };
+    auto install = [&](int32_t expert, int32_t slot) {
+        return uploader.install(0, offset_of(expert), experts.span(), families, 3, slot, reader(offset_of(expert)));
+    };
+    auto check = [&](int32_t expert, int32_t slot) {
+        for (int f = 0; f < 3; ++f) {
+            std::vector<uint8_t> got(families[f].bytes);
+            ggml_backend_tensor_get(families[f].tensor, got.data(), (size_t) slot * families[f].bytes, got.size());
+            assert(std::memcmp(got.data(), experts.file.data() + offset_of(expert) + families[f].span_offset,
+                               got.size()) == 0);
+        }
+    };
+
+    // The prewarm order: worst-ranked first, so the best-ranked id is the most recently used.
+    for (int32_t expert = 5; expert >= 0; --expert) assert(preload(expert));
+    assert(!preload(3));                                        // already held: no read
+    assert(experts.reads == 6 && uploader.uploaded_bytes() == 0);
+    assert(uploader.tier_hits() == 0 && uploader.tier_misses() == 0);
+
+    assert(!install(2, 0));                                     // a tier hit: no read
+    check(2, 0);
+    assert(experts.reads == 6 && uploader.tier_hits() == 1);
+    assert(install(10, 1));                                     // evicts expert 5, the least recent
+    check(10, 1);
+    assert(!install(0, 2) && !install(4, 3));                   // best-ranked ids survived
+    check(0, 2);
+    check(4, 3);
+    assert(install(5, 0) && experts.reads == 8);
+    check(5, 0);
+
+    // A failed read propagates and leaves the tier usable; invalid spans are rejected.
+    bool threw = false;
+    try {
+        uploader.preload(0, 999999, experts.span(), [](uint8_t *, size_t) -> size_t { throw std::runtime_error("read failed"); });
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    assert(threw);
+    assert(preload(11));
+    for (size_t span : { size_t(0), uploader.entry_bytes() }) {
+        threw = false;
+        try {
+            uploader.preload(0, 0, span, reader(0));
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        assert(threw);
+    }
+    std::cout << "RAM tier preload: " << experts.reads.load() << " reads, " << uploader.tier_hits() << " tier hits\n";
+
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+
 int main() {
     ggml_backend_load_all();
     test_tier_policy();
     test_tier_concurrent_load();
     test_slot_map_upload();
+    test_preload();
     std::cout << "test-les-expert-upload: OK\n";
     return 0;
 }

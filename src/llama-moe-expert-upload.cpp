@@ -69,19 +69,10 @@ void les_expert_uploader::upload(const uint8_t * span, const les_upload_family *
     n_uploaded.fetch_add(bytes, std::memory_order_relaxed);
 }
 
-bool les_expert_uploader::install(uint32_t file, uint64_t offset, size_t span,
-                                  const les_upload_family * families, int n_families, int32_t slot,
-                                  const read_fn & read) {
-    if (n_families <= 0 || slot < 0 || span + kAlign > tier.entry_size()) {
-        throw std::invalid_argument("les_expert_uploader: invalid install request");
-    }
-    for (int i = 0; i < n_families; ++i) {
-        const les_upload_family & family = families[i];
-        if (!family.tensor || family.span_offset + family.bytes > span) {
-            throw std::invalid_argument("les_expert_uploader: family outside the expert span");
-        }
-    }
-    les_host_tier::ref entry = tier.acquire({ file, offset });
+// Returns a referenced tier entry that holds the span, reading it on a miss.
+les_host_tier::ref les_expert_uploader::load(uint32_t file, uint64_t offset, size_t span, const read_fn & read,
+                                             bool counted) {
+    les_host_tier::ref entry = tier.acquire({ file, offset }, counted);
     if (!entry.hit) {
         try {
             entry.lead = read(entry.data, tier.entry_size());
@@ -94,12 +85,37 @@ bool les_expert_uploader::install(uint32_t file, uint64_t offset, size_t span,
         }
         tier.publish(entry.index, entry.lead);
     }
+    return entry;
+}
+
+bool les_expert_uploader::install(uint32_t file, uint64_t offset, size_t span,
+                                  const les_upload_family * families, int n_families, int32_t slot,
+                                  const read_fn & read) {
+    if (n_families <= 0 || slot < 0 || span + kAlign > tier.entry_size()) {
+        throw std::invalid_argument("les_expert_uploader: invalid install request");
+    }
+    for (int i = 0; i < n_families; ++i) {
+        const les_upload_family & family = families[i];
+        if (!family.tensor || family.span_offset + family.bytes > span) {
+            throw std::invalid_argument("les_expert_uploader: family outside the expert span");
+        }
+    }
+    const les_host_tier::ref entry = load(file, offset, span, read, true);
     try {
         upload(entry.data + entry.lead, families, n_families, slot);
     } catch (...) {
         tier.release(entry.index);
         throw;
     }
+    tier.release(entry.index);
+    return !entry.hit;
+}
+
+bool les_expert_uploader::preload(uint32_t file, uint64_t offset, size_t span, const read_fn & read) {
+    if (span == 0 || span + kAlign > tier.entry_size()) {
+        throw std::invalid_argument("les_expert_uploader: invalid preload request");
+    }
+    const les_host_tier::ref entry = load(file, offset, span, read, false);
     tier.release(entry.index);
     return !entry.hit;
 }

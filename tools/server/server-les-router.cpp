@@ -62,6 +62,9 @@ std::string resolve_path(const std::filesystem::path & base, const json & value)
     return std::filesystem::absolute(base / scalar(value)).lexically_normal().string();
 }
 
+// Expert runtime files in a model's env object; relative paths resolve like args.model.
+const std::set<std::string> env_paths{"LLAMA_MOE_PREWARM", "LLAMA_MOE_SWEEP"};
+
 server_http_res_ptr reply(int status, const json & body) {
     auto res = std::make_unique<server_http_res>();
     res->status = status;
@@ -220,7 +223,7 @@ struct les_worker {
         }
         if (profile.contains("env")) {
             for (const auto & item : profile.at("env").items()) {
-                env[item.key()] = scalar(item.value());
+                env[item.key()] = env_paths.count(item.key()) ? resolve_path(base, item.value()) : scalar(item.value());
             }
         }
         env["LLAMA_MOE_F_NOCACHE"] = "0";
@@ -409,7 +412,7 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         "LLAMA_MOE_PREFETCH_READ", "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
         "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET",
         "LLAMA_MOE_DECODE_HANDOFF", "LLAMA_MOE_IO_THREADS", "LLAMA_MOE_RAM_CACHE_MIB",
-        "LLAMA_MOE_VRAM_EXPERT_MIB"};
+        "LLAMA_MOE_VRAM_EXPERT_MIB", "LLAMA_MOE_PREWARM", "LLAMA_MOE_SWEEP"};
     for (const auto & entry : models.items()) {
         scalar(entry.key());
         check_keys(entry.value(), {"args", "env"});
@@ -462,6 +465,15 @@ void validate_config(const json & config, const std::filesystem::path & base, st
             const auto mib = scalar(env.at("LLAMA_MOE_VRAM_EXPERT_MIB"));
             require(!mib.empty() && mib.size() <= 7 && mib.find_first_not_of("0123456789") == std::string::npos &&
                     std::stoi(mib) <= 1048576, "LLAMA_MOE_VRAM_EXPERT_MIB must be an integer in 0..1048576 (MiB)");
+        }
+        if (env.contains("LLAMA_MOE_PREWARM")) {
+            const auto path = resolve_path(base, env.at("LLAMA_MOE_PREWARM"));
+            require(std::filesystem::is_regular_file(path), "LLAMA_MOE_PREWARM file does not exist: " + path);
+        }
+        if (env.contains("LLAMA_MOE_SWEEP")) {
+            const auto path = std::filesystem::path(resolve_path(base, env.at("LLAMA_MOE_SWEEP")));
+            require(std::filesystem::is_directory(path.parent_path()) && !std::filesystem::is_directory(path),
+                    "LLAMA_MOE_SWEEP must name a file in an existing directory: " + path.string());
         }
         if (env.contains("LLAMA_MOE_DECODE_HANDOFF")) {
             const auto handoff = scalar(env.at("LLAMA_MOE_DECODE_HANDOFF"));

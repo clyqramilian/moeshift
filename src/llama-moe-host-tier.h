@@ -64,7 +64,8 @@ public:
     size_t entry_size() const { return entry_bytes; }
 
     // Returns a referenced entry. Waits while another thread loads the same key.
-    ref acquire(const les_host_tier_key & key) {
+    // `counted = false` keeps the access out of hits() and misses() (prewarm).
+    ref acquire(const les_host_tier_key & key, bool counted = true) {
         std::unique_lock<std::mutex> lock(mutex);
         for (;;) {
             const auto found = map.find(key);
@@ -75,7 +76,7 @@ public:
             if (e.state == state_loaded) {
                 e.refs++;
                 touch(found->second);
-                n_hits++;
+                n_hits += counted;
                 return { slot_data(found->second), e.lead, found->second, true };
             }
             // Loading by another thread: wait for publish or abandon, then look again.
@@ -102,7 +103,7 @@ public:
         e.refs = 1;
         map[key] = victim;
         touch(victim);
-        n_misses++;
+        n_misses += counted;
         return { slot_data(victim), 0, victim, false };
     }
 
