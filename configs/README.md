@@ -84,6 +84,25 @@ below to configure a model outside the wizard.
 4. Save the file and run `moeshift`. Use the displayed API URL and the model
    ID in your client. The first inference request loads the model.
 
+## Windows (AMD HIP, untested)
+
+Windows support is being ported and has not run on Windows yet. Follow the
+[Windows test runbook](../WINDOWS_TEST.md), which contains a complete example
+configuration for 16 GB VRAM and 32 GB RAM with every key explained. Differences from the steps above:
+
+- There is no setup wizard or Homebrew install. Prepare experts with
+  `.venv\Scripts\python tools\moe\experts.py extract` and `verify` from a source checkout
+  (Python 3.10+, `pip install .\gguf-py`). It refuses to start when the drive lacks space.
+- Write paths in JSON as `D:/MoEShift/models/...` or `D:\\MoEShift\\models\\...`. A single
+  backslash is invalid JSON.
+- Pass the file explicitly with `moeshift.exe --config FILE`.
+- `env.LLAMA_GPU_KEEPALIVE` and `env.LLAMA_MOE_DECODE_HANDOFF` are Metal features; set the
+  keepalive to `0` and leave the handoff unset.
+- Use `env.LLAMA_MOE_RAM_CACHE_MIB` and `env.LLAMA_MOE_IO_THREADS` from the reference below
+  for the host RAM tier and the NVMe reader threads; start the RAM tier at `8192` on a 32 GB PC.
+- `env.LLAMA_MOE_QUIET: 0` prints the expert diagnostics that `tools/moe/bench.py` reads for
+  cache hit rate and NVMe bytes per token.
+
 ## Flash Next with Q8_0 hyper-connections (optional)
 
 The GSQ-RCO GGUF stores the four per-layer hyper-connection matrices in BF16. They are read for

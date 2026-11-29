@@ -29,6 +29,25 @@ See the [model benchmarks](../README.md#tested-models-and-benchmarks) for measur
 speed and memory use. Other models sharing these identifiers are not covered
 by those measurements.
 
+## Windows with AMD GPUs (HIP): status
+
+A Windows port for discrete AMD GPUs using the AMD HIP SDK 7.2 is in progress. The first
+target is a Radeon RX 9070 XT (`gfx1201`, 16 GB). "Builds" means the Windows build of this
+repository compiles and starts. "Verified" means a real model produced correct output on that
+GPU (with SSD expert streaming for the streaming architectures). Neither has happened yet. Synthetic and Linux checks do not
+count as either. See the [Windows test runbook](../WINDOWS_TEST.md).
+
+| Model / architecture | Builds on Windows | Verified with a real model on the RX 9070 XT |
+|---|---|---|
+| Ordinary GGUF models (no expert streaming) | Not yet | Not yet |
+| Qwen3.6-35B-A3B — `qwen35moe` | Not yet | Not yet |
+| Qwen 3.8 Flash Next — `qwen4exp` | Not yet | Not yet |
+| Inkling 2 Mini — `inkling2_loop` | Not yet | Not planned for the first runs |
+
+Expert preparation with `tools/moe/experts.py` handles Windows paths (drive letters, spaces,
+paths over 260 characters). This was checked on Linux with Windows path logic, not on Windows.
+The setup wizard and the Homebrew install remain macOS-only.
+
 ## Models loaded directly from GGUF
 
 Use `moeshift` for chat and completions, or `llama-cli` / `llama-completion`
