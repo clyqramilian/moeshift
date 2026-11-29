@@ -612,6 +612,9 @@ struct llama_moe_slot_runtime::impl {
     uint64_t miss_pos[16] = {};
     uint64_t miss_pos_steps = 0;
     uint64_t miss_per_layer_steps = 0;
+    // Cumulative one-token decode demand (all layers): routed unique experts and slot misses.
+    uint64_t decode_unique_total = 0;
+    uint64_t decode_miss_total = 0;
     int64_t last_process_ns = 0;
     // Last flushed step per kind: decode steps and prefill ubatches are counted separately.
     uint64_t last_flush_idx[2] = {};
@@ -2341,11 +2344,23 @@ install_timing start_demand(
         }
         const int64_t pread_ns = stats.pread_ns.load(std::memory_order_relaxed);
         const uint64_t bytes = stats.n_bytes.load(std::memory_order_relaxed);
-        moe_log("total[%s]: miss=%llu bytes=%.1f MiB pread=%.0fms",
+        // Cumulative decode totals: hit rate = 1 - decode_miss/decode_unique; bytes_all includes prefetch.
+        std::string tier;
+        if (uploader) {
+            tier = format(" ram_hits=%llu ram_misses=%llu", (unsigned long long) uploader->tier_hits(),
+                          (unsigned long long) uploader->tier_misses());
+        }
+        moe_log("total[%s]: miss=%llu bytes=%.1f MiB pread=%.0fms decode_steps=%llu decode_unique=%llu "
+                "decode_miss=%llu bytes_all=%.1f MiB%s",
             tag,
             (unsigned long long) miss,
             mib_of((size_t) bytes),
-            pread_ns / 1e6);
+            pread_ns / 1e6,
+            (unsigned long long) n_decode_step,
+            (unsigned long long) decode_unique_total,
+            (unsigned long long) decode_miss_total,
+            mib_of((size_t) io_bytes_all.load(std::memory_order_relaxed)),
+            tier.c_str());
     }
 
     const llama_model & model;
@@ -3222,6 +3237,10 @@ void llama_moe_slot_runtime::process(
     pimpl->cur.n_layers++;
     pimpl->cur.unique_sum += n_unique;
     pimpl->cur.miss_sum += n_miss;
+    if (n_tokens <= 1) {
+        pimpl->decode_unique_total += (uint64_t) n_unique;
+        pimpl->decode_miss_total += (uint64_t) n_miss;
+    }
     pimpl->cur.n_th = std::max(pimpl->cur.n_th, timing.n_th);
     pimpl->cur.pack_layers += state.pack_ok ? 1 : 0;
     pimpl->cur.wall_ns += timing.wall_ns;
