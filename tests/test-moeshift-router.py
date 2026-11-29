@@ -466,7 +466,7 @@ class RouterTest(RouterFixture):
                                     capture_output=True, timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn(b"moe-experts requires a qwen4exp, qwen35moe or inkling2_loop", result.stderr)
-            self.assertTrue(b"manifest" in result.stderr or b"requires a build with Metal" in result.stderr,
+            self.assertTrue(b"manifest" in result.stderr or b"requires a GPU backend" in result.stderr,
                             result.stderr)
 
     def test_reject_removed_configuration(self):
