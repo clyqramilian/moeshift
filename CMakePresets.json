@@ -32,6 +32,18 @@
     { "name": "vulkan",   "hidden": true, "cacheVariables": { "GGML_VULKAN":      "ON" } },
 
     {
+        "name": "hip-gfx1201", "hidden": true,
+        "description": "AMD HIP SDK for Windows: Radeon RX 9070 / 9070 XT (RDNA4)",
+        "cacheVariables": {
+            "GGML_HIP":           "ON",
+            "GPU_TARGETS":        "gfx1201",
+            "CMAKE_PREFIX_PATH":  "$env{HIP_PATH}",
+            "CMAKE_C_COMPILER":   "$env{HIP_PATH}/bin/clang.exe",
+            "CMAKE_CXX_COMPILER": "$env{HIP_PATH}/bin/clang++.exe"
+        }
+    },
+
+    {
         "name": "x64-windows-llvm", "hidden": true,
         "cacheVariables": {
             "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/cmake/x64-windows-llvm.cmake"
@@ -90,6 +102,11 @@
     { "name": "x64-windows-sycl-release-f16", "inherits": [ "sycl-base", "release", "sycl_f16" ] },
 
     { "name": "x64-windows-vulkan-debug", "inherits": [ "base", "vulkan", "debug" ] },
-    { "name": "x64-windows-vulkan-release", "inherits": [ "base", "vulkan", "release" ] }
+    { "name": "x64-windows-vulkan-release", "inherits": [ "base", "vulkan", "release" ] },
+
+    {
+        "name": "x64-windows-hip-release", "inherits": [ "base", "hip-gfx1201", "release" ],
+        "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+    }
   ]
 }
