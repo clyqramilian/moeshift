@@ -178,3 +178,6 @@ tools/omni/**/pt/
 # Local git worktrees
 
 /.worktrees/
+
+# MoEShift measurement output (tools/moe/bench.py)
+/results/
