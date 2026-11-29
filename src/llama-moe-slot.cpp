@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-experts.h"
+#include "llama-moe-expert-upload.h"
 
 #include <algorithm>
 #include <atomic>
@@ -267,6 +268,9 @@ struct lookahead_expert_prefetch {
             moe_log("lookahead-prefetch: off (depth=0)");
         }
     }
+
+    // Joins the worker if the runtime's constructor throws after init() (e.g. a failed RAM tier allocation).
+    ~lookahead_expert_prefetch() { stop(); }
 
     void stop() {
         {
@@ -770,16 +774,30 @@ install_timing start_demand(
             }
         }
         // Experts loading preadv's the packed expert span straight into its slot, which requires both a
-        // packed layout and CPU-addressable slot tensors. Do not guess either, and do not silently fall
-        // back to an upload path: private Metal buffers (non-unified memory) expose tensor->data as a
-        // virtual address that is not writable from the CPU.
+        // packed layout and CPU-addressable slot tensors. Do not guess either: private Metal buffers
+        // (non-unified memory) expose tensor->data as a virtual address that is not writable from the CPU.
+        // Slots in ordinary device memory (HIP/CUDA) are filled through les_expert_uploader instead.
+        bool device_slots = false;
+        for (const auto & layer : layers) {
+            for (const auto & b : layer.bindings) {
+                device_slots = device_slots || les_expert_uploader::required(b.tensor);
+            }
+        }
         for (const auto & layer : layers) {
             if (layer.enabled && !layer.pack_ok) {
                 throw std::runtime_error(
                     "MoE experts layer is not packed; preadv loading requires gate/up/down contiguous per expert");
             }
             for (const auto & b : layer.bindings) {
-                if (!b.tensor->buffer || !ggml_backend_buffer_is_host_addressable(b.tensor->buffer)) {
+                if (!b.tensor->buffer) {
+                    throw std::runtime_error(format("MoE slot tensor '%s' is not allocated", ggml_get_name(b.tensor)));
+                }
+                if (device_slots && !les_expert_uploader::required(b.tensor)) {
+                    throw std::runtime_error(format(
+                        "MoE slot tensor '%s' is in host memory while other slots are in device memory; "
+                        "offload all expert layers (n-gpu-layers 99)", ggml_get_name(b.tensor)));
+                }
+                if (!device_slots && !ggml_backend_buffer_is_host_addressable(b.tensor->buffer)) {
                     throw std::runtime_error(format(
                         "MoE slot tensor '%s' is not CPU-addressable; preadv loading requires host-visible slots",
                         ggml_get_name(b.tensor)));
@@ -921,8 +939,137 @@ install_timing start_demand(
                 }
             }
         }
+        if (device_slots) {
+            init_uploader();
+        }
+#ifdef GGML_USE_METAL
+        resident_missing = !uploader;
+#endif
         sweep_init();
         prewarm_init();
+    }
+
+    // Bytes from the start of a packed expert to the end of its last family.
+    static size_t pack_span(const std::vector<binding> & bindings, size_t base) {
+        size_t end = base;
+        for (const auto & b : bindings) {
+            end = std::max(end, b.entry->offset + b.entry->bytes_per_expert);
+        }
+        return end - base;
+    }
+
+    // LLAMA_MOE_RAM_CACHE_MIB: host RAM tier for device slots (0 = staging minimum only).
+    static size_t ram_cache_bytes() {
+        const char * value = std::getenv("LLAMA_MOE_RAM_CACHE_MIB");
+        if (!value || !*value) {
+            return 0;
+        }
+        char * end = nullptr;
+        const unsigned long long mib = std::strtoull(value, &end, 10);
+        if (*end != '\0' || value[0] == '-' || mib > (1ULL << 20)) {
+            throw std::invalid_argument("LLAMA_MOE_RAM_CACHE_MIB must be an integer in 0..1048576");
+        }
+        return (size_t) mib << 20;
+    }
+
+    void init_uploader() {
+        ggml_backend_dev_t dev = nullptr;
+        size_t max_span = 0;
+        for (const auto & layer : layers) {
+            if (!layer.enabled) {
+                continue;
+            }
+            max_span = std::max(max_span, pack_span(layer.bindings, layer.pack_base));
+            if (!layer.dec_bindings.empty()) {
+                max_span = std::max(max_span, pack_span(layer.dec_bindings, layer.dec_pack_base));
+            }
+            for (const auto * set : { &layer.bindings, &layer.dec_bindings }) {
+                for (const auto & b : *set) {
+                    const ggml_tensor * t = b.tensor->view_src ? b.tensor->view_src : b.tensor;
+                    ggml_backend_dev_t d = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+                    if (!d || (dev && d != dev)) {
+                        throw std::runtime_error("MoE device slots must all be on one GPU");
+                    }
+                    dev = d;
+                }
+            }
+        }
+        if (!dev || max_span == 0) {
+            throw std::runtime_error("MoE device slots have no device or packed span");
+        }
+        // Every concurrent reader pins one entry: demand and prefetch helpers, plus slack.
+        const size_t min_entries = 4 * (size_t) moe_ssd_io_threads() + 16;
+        uploader = std::make_unique<les_expert_uploader>(dev, max_span, ram_cache_bytes(), min_entries);
+        moe_log("device slots on %s: RAM tier %zu entries x %.2f MiB = %.0f MiB (%s), copy backend ready",
+                ggml_backend_dev_name(dev), uploader->entries(), mib_of(uploader->entry_bytes()),
+                mib_of(uploader->pool_bytes()), uploader->pinned() ? "pinned" : "pageable");
+    }
+
+    // Reads [offset, offset + span) into a 4 KiB-aligned tier entry and returns where the span starts.
+    // With an unbuffered handle the sector-aligned superset goes straight into the entry (no staging copy).
+    // The superset may run past the end of the file; only the requested bytes must arrive.
+    size_t read_span_aligned(llama_pio_file fd, size_t offset, size_t span, uint8_t * entry, size_t capacity) {
+        const size_t align = llama_pio_alignment(fd);
+        const llama_pio_span sp = llama_pio_aligned_span(offset, span, align);
+        if (align > les_expert_uploader::kAlign || sp.length > capacity) {
+            const llama_pio_iov iov = { entry, span };
+            readv_span(fd, offset, &iov, 1);
+            return 0;
+        }
+        size_t done = 0;
+        while (done < sp.length) {
+            const int64_t result = llama_pio_pread(fd, entry + done, sp.length - done, sp.offset + done);
+            if (result < 0 && errno == EINTR) {
+                continue;
+            }
+            if (result <= 0) {
+                break;
+            }
+            done += (size_t) result;
+        }
+        if (done < sp.skip + span) {
+            throw std::runtime_error(format("failed to read MoE experts at offset %zu", offset));
+        }
+        io_bytes_all.fetch_add(done, std::memory_order_relaxed);
+        io_calls_all.fetch_add(1, std::memory_order_relaxed);
+        return sp.skip;
+    }
+
+    uint32_t file_id(const std::string & path) {
+        std::lock_guard<std::mutex> lock(fd_mutex);
+        return file_ids.emplace(path, (uint32_t) file_ids.size()).first->second;
+    }
+
+    // Device slots: each expert goes NVMe -> RAM tier entry -> copy stream -> slot (no direct preadv).
+    int64_t read_experts_upload(const std::vector<binding> & bindings, const std::string & path, size_t base,
+                                size_t stride, const pending_install * items, int count) {
+        les_upload_family families[8];
+        const int n = (int) bindings.size();
+        GGML_ASSERT(n > 0 && n <= 8);
+        for (int i = 0; i < n; ++i) {
+            families[i] = { bindings[(size_t) i].tensor, bindings[(size_t) i].entry->offset - base,
+                            bindings[(size_t) i].entry->bytes_per_expert };
+        }
+        const size_t span = pack_span(bindings, base);
+        const uint32_t file = file_id(path);
+        const llama_pio_file fd = fd_for(path);
+        int64_t read_ns = 0;
+        for (int item = 0; item < count; ++item) {
+            const size_t offset = base + (size_t) items[item].expert * stride;
+            const bool read = uploader->install(file, offset, span, families, n, items[item].slot,
+                [&](uint8_t * entry, size_t capacity) -> size_t {
+                    const int64_t t0 = now_ns();
+                    const size_t lead = read_span_aligned(fd, offset, span, entry, capacity);
+                    read_ns += now_ns() - t0;
+                    return lead;
+                });
+            if (read) {
+                stats.n_bytes.fetch_add(span, std::memory_order_relaxed);
+            }
+        }
+        stats.pread_ns.fetch_add(read_ns, std::memory_order_relaxed);
+        stats.n_miss.fetch_add(count, std::memory_order_relaxed);
+        return read_ns;
     }
 
     layer_state & decode_state(int layer) {
@@ -1382,6 +1529,11 @@ install_timing start_demand(
             moe_log("loop-cache: copied %.1f MiB between visits", mib_of(copied));
         }
         log_io("final");
+        if (uploader) {
+            moe_log("ram-tier: entries=%zu hits=%llu misses=%llu uploaded=%.1f MiB",
+                    uploader->entries(), (unsigned long long) uploader->tier_hits(),
+                    (unsigned long long) uploader->tier_misses(), mib_of(uploader->uploaded_bytes()));
+        }
         report_merge();
         if (sweep_fp) {
             fclose(sweep_fp);
@@ -1608,7 +1760,8 @@ install_timing start_demand(
             if (s && *s && *s != '0') return 2;
             return 0;
         }();
-        if (mode == 0 && window_mode && count == 1 && copy_from_loop_cache(state, items[0])) {
+        // Device slots: loop visits share RAM tier entries instead of copying between windows.
+        if (mode == 0 && window_mode && count == 1 && !uploader && copy_from_loop_cache(state, items[0])) {
             return 0;
         }
 
@@ -1654,6 +1807,9 @@ install_timing start_demand(
             // 记账照做（让上层以为读成功了），但不落盘 —— 用于隔离 I/O 与结构开销。
             stats.n_miss.fetch_add(count, std::memory_order_relaxed);
             return 0;
+        }
+        if (uploader) {
+            return read_experts_upload(bindings, path, base, stride, items, count);
         }
 
         // LLAMA_MOE_READ_DELAY_US：给每次读加固定延迟。
@@ -2241,6 +2397,11 @@ install_timing start_demand(
     std::unordered_map<std::string, llama_pio_file> fds;
     std::mutex fd_mutex;
     io_stats stats;
+    // Discrete GPUs: slots in device memory, filled through a host RAM tier (docs/les/hip-expert-slots.md).
+    std::unique_ptr<les_expert_uploader> uploader;
+    std::unordered_map<std::string, uint32_t> file_ids;
+    // Metal resident/missing decode with asynchronous demand reads. Off when slots need uploads.
+    bool resident_missing = false;
     lookahead_expert_prefetch lookahead;
     ggml_tensor * lookahead_pending = nullptr;
 
@@ -2503,6 +2664,10 @@ llama_moe_slot_runtime::llama_moe_slot_runtime(const llama_model & model) :
 
 llama_moe_slot_runtime::~llama_moe_slot_runtime() = default;
 
+bool llama_moe_slot_runtime::resident_missing_decode() const {
+    return pimpl->resident_missing;
+}
+
 bool llama_moe_slot_runtime::uses_layer(int layer) const {
     return layer >= 0 && layer < (int) pimpl->layers.size() && pimpl->layers[layer].enabled;
 }
@@ -2555,6 +2720,9 @@ void llama_moe_slot_runtime::set_adaptive_phase(bool decode) {
         }
         pimpl->clear_layer_cache(state);
     }
+    // Only Metal can release and restore bank pages. Elsewhere (HIP/CUDA VRAM, CPU) the allocation
+    // stays and only the slot maps change phase.
+    if (!pimpl->resident_missing) bases.clear();
     for (const auto & buffer : bases) {
         std::vector<span> ranges;
         for (const auto & base : buffer.second) {
@@ -2988,11 +3156,17 @@ void llama_moe_slot_runtime::process(
         pending.size()*4 >= (size_t) pimpl->n_expert*3;
     const bool read_pack = pipelined_prefill && (dense_prefill || pimpl->prefill_layer == layer);
     const llama_moe_slot_runtime::impl::install_timing timing =
-        (window_mode && !pending.empty())
+        (window_mode && !pending.empty() && pimpl->resident_missing)
         ? pimpl->start_demand(state, pending)
         : read_pack
             ? pimpl->install_prefill_pipeline(layer, pending, dense_prefill)
             : pimpl->install_pending(state, pending, window_mode);
+    if (!pimpl->resident_missing && !pimpl->demand_next.empty()) {
+        // Single-phase decode: demand reads are complete, so the next layer's prefetch starts now.
+        pimpl->lookahead.arm(pimpl->demand_next_layer, pimpl->demand_next);
+        pimpl->demand_next_layer = -1;
+        pimpl->demand_next.clear();
+    }
     if (!read_pack && pimpl->prefill_data && layer + 1 == (int) pimpl->layers.size()) {
         pimpl->stop_prefill_read();
     }

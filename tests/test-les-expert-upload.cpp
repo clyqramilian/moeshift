@@ -1,0 +1,281 @@
+// Device-slot expert loading (docs/les/hip-expert-slots.md) on the CPU backend:
+// the slot map (les_protected_cache), the RAM tier and the uploader must place exactly
+// the bytes a direct read of the expert file returns.
+
+#include "../src/llama-moe-expert-upload.h"
+#include "../src/llama-moe-host-tier.h"
+#include "../src/llama-moe-protected-cache.h"
+
+#include "ggml-backend.h"
+#include "ggml.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <mutex>
+#include <random>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+static void test_tier_policy() {
+    std::vector<uint8_t> memory(3 * 16);
+    les_host_tier tier;
+    tier.init(memory.data(), 16, 3);
+
+    auto load = [&](uint64_t offset) {
+        auto ref = tier.acquire({ 0, offset });
+        if (!ref.hit) {
+            ref.data[0] = (uint8_t) offset;
+            tier.publish(ref.index, 0);
+        }
+        tier.release(ref.index);
+        return ref;
+    };
+    assert(!load(1).hit && !load(2).hit && !load(3).hit);
+    assert(load(1).hit);                              // 1 becomes most recent
+    assert(!load(4).hit);                             // evicts 2, the least recent
+    assert(load(1).hit && load(3).hit && load(4).hit);
+    assert(!load(2).hit);
+    assert(tier.evictions() == 2);
+
+    // The same offset in another file is another key.
+    auto other = tier.acquire({ 1, 1 });
+    assert(!other.hit);
+    tier.publish(other.index, 0);
+    tier.release(other.index);
+
+    // Referenced entries are never evicted; a full pool reports it.
+    auto a = tier.acquire({ 2, 1 }); tier.publish(a.index, 0);
+    auto b = tier.acquire({ 2, 2 }); tier.publish(b.index, 0);
+    auto c = tier.acquire({ 2, 3 }); tier.publish(c.index, 0);
+    bool threw = false;
+    try {
+        tier.acquire({ 2, 4 });
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    assert(threw);
+    tier.release(a.index); tier.release(b.index); tier.release(c.index);
+
+    // An abandoned load is forgotten; the next request loads again.
+    auto failed = tier.acquire({ 3, 7 });
+    assert(!failed.hit);
+    tier.abandon(failed.index);
+    auto retry = tier.acquire({ 3, 7 });
+    assert(!retry.hit);
+    tier.publish(retry.index, 5);
+    tier.release(retry.index);
+    auto again = tier.acquire({ 3, 7 });
+    assert(again.hit && again.lead == 5);
+    tier.release(again.index);
+}
+
+static void test_tier_concurrent_load() {
+    std::vector<uint8_t> memory(8 * 16);
+    les_host_tier tier;
+    tier.init(memory.data(), 16, 8);
+    std::atomic<int> loads{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&]() {
+            auto ref = tier.acquire({ 0, 42 });
+            if (!ref.hit) {
+                loads++;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                ref.data[0] = 42;
+                tier.publish(ref.index, 0);
+            }
+            assert(ref.data[0] == 42);
+            tier.release(ref.index);
+        });
+    }
+    for (auto & t : threads) t.join();
+    assert(loads == 1);
+}
+
+struct synthetic_experts {
+    static constexpr int    n_expert = 24;
+    static constexpr size_t base     = 4096 + 17;          // unaligned on purpose
+    static const size_t     family_bytes[3];
+    size_t stride = 0;
+    std::filesystem::path path;
+    std::vector<uint8_t> file;
+    std::mutex mutex;
+    FILE * fp = nullptr;
+    std::atomic<int> reads{0};
+
+    synthetic_experts() {
+        stride = family_bytes[0] + family_bytes[1] + family_bytes[2] + 13;
+        file.resize(base + n_expert * stride);
+        std::mt19937 random(7);
+        for (auto & byte : file) byte = (uint8_t) random();
+        path = std::filesystem::temp_directory_path() / "test-les-expert-upload.bin";
+        FILE * out = std::fopen(path.string().c_str(), "wb");
+        assert(out);
+        assert(std::fwrite(file.data(), 1, file.size(), out) == file.size());
+        std::fclose(out);
+        fp = std::fopen(path.string().c_str(), "rb");
+        assert(fp);
+    }
+    ~synthetic_experts() {
+        std::fclose(fp);
+        std::filesystem::remove(path);
+    }
+    size_t family_offset(int f) const {
+        size_t offset = 0;
+        for (int i = 0; i < f; ++i) offset += family_bytes[i];
+        return offset;
+    }
+    size_t span() const { return family_offset(3); }
+    // Reads like an unbuffered handle: the 4 KiB-aligned superset, cut short at the end of the file.
+    size_t read(uint64_t offset, uint8_t * dst, size_t n, size_t capacity) {
+        std::lock_guard<std::mutex> lock(mutex);
+        reads++;
+        const uint64_t begin = offset / 4096 * 4096;
+        const size_t length = (size_t) ((offset + n + 4095) / 4096 * 4096 - begin);
+        assert(length <= capacity);
+        const size_t got = (size_t) std::min<uint64_t>(length, file.size() - begin);
+        if (std::fseek(fp, (long) begin, SEEK_SET) != 0 || std::fread(dst, 1, got, fp) != got ||
+            got < offset - begin + n) {
+            throw std::runtime_error("synthetic read failed");
+        }
+        return (size_t) (offset - begin);
+    }
+};
+const size_t synthetic_experts::family_bytes[3] = { 1000, 1536, 777 };
+
+static void test_slot_map_upload() {
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    assert(cpu);
+    ggml_backend_t backend = ggml_backend_dev_init(cpu, nullptr);
+    assert(backend);
+
+    synthetic_experts experts;
+    constexpr int n_slots = 15 + 6;  // recent + protected, as in a decode window
+    ggml_init_params params = { 3 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    les_upload_family families[3];
+    for (int f = 0; f < 3; ++f) {
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (int64_t) synthetic_experts::family_bytes[f], n_slots);
+        families[f] = { t, experts.family_offset(f), synthetic_experts::family_bytes[f] };
+    }
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    assert(buffer);
+    assert(!les_expert_uploader::required(families[0].tensor)); // CPU slots are written in place normally
+
+    // Small tier: forces hits and evictions while the slot map runs.
+    les_expert_uploader uploader(cpu, experts.span(), 0, 9);
+    assert(uploader.entries() == 9);
+
+    les_protected_cache policy;
+    policy.configure(15, n_slots, synthetic_experts::n_expert);
+    std::vector<int32_t> slot_to_expert(n_slots, -1), expert_to_slot(synthetic_experts::n_expert, -1);
+    std::vector<uint64_t> ages(n_slots, 0);
+    uint64_t age = 0;
+    std::mt19937 random(11);
+    std::uniform_int_distribution<int> pick(0, synthetic_experts::n_expert - 1);
+
+    auto install = [&](int32_t expert, int32_t slot) {
+        const uint64_t offset = synthetic_experts::base + (uint64_t) expert * experts.stride;
+        uploader.install(0, offset, experts.span(), families, 3, slot,
+            [&](uint8_t * entry, size_t capacity) {
+                assert(capacity >= experts.span() + les_expert_uploader::kAlign);
+                return experts.read(offset, entry, experts.span(), capacity);
+            });
+    };
+    auto check = [&](int32_t expert, int32_t slot) {
+        for (int f = 0; f < 3; ++f) {
+            std::vector<uint8_t> got(families[f].bytes);
+            ggml_backend_tensor_get(families[f].tensor, got.data(), (size_t) slot * families[f].bytes, got.size());
+            const uint8_t * want = experts.file.data() + synthetic_experts::base +
+                                   (size_t) expert * experts.stride + families[f].span_offset;
+            if (std::memcmp(got.data(), want, got.size()) != 0) {
+                std::cerr << "mismatch expert " << expert << " slot " << slot << " family " << f << "\n";
+                std::abort();
+            }
+        }
+    };
+
+    int installs = 0;
+    for (int step = 0; step < 400; ++step) {
+        std::vector<uint8_t> requested(synthetic_experts::n_expert, 0);
+        std::vector<int32_t> routed;
+        while ((int) routed.size() < 4) {
+            const int e = pick(random) % (step % 3 == 0 ? synthetic_experts::n_expert : 10);
+            if (!requested[e]) { requested[e] = 1; routed.push_back(e); }
+        }
+        policy.begin_step(requested);
+        for (int32_t expert : routed) {
+            int32_t slot = expert_to_slot[expert];
+            if (slot >= 0) {
+                policy.hit(slot, slot_to_expert, ages, requested, {});
+            } else {
+                slot = policy.miss(slot_to_expert, ages, requested, {});
+                assert(slot >= 0);
+                if (slot_to_expert[slot] >= 0) expert_to_slot[slot_to_expert[slot]] = -1;
+                slot_to_expert[slot] = expert;
+                expert_to_slot[expert] = slot;
+                install(expert, slot);
+                installs++;
+            }
+            ages[slot] = ++age;
+        }
+        for (int32_t expert : routed) check(expert, expert_to_slot[expert]);
+    }
+    // Every resident expert is still intact after all evictions.
+    for (int32_t slot = 0; slot < n_slots; ++slot) {
+        if (slot_to_expert[slot] >= 0) check(slot_to_expert[slot], slot);
+    }
+    assert(installs > 0);
+    assert(uploader.tier_hits() > 0 && uploader.tier_misses() > 0);
+    assert((int) uploader.tier_misses() == experts.reads.load());
+    assert((uint64_t) installs == uploader.tier_hits() + uploader.tier_misses());
+    std::cout << "slot map + RAM tier: " << installs << " installs, " << uploader.tier_hits() << " tier hits, "
+              << uploader.tier_misses() << " reads\n";
+
+    // Concurrent installs (demand + prefetch threads) into distinct slots, overlapping experts.
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&, t]() {
+            for (int i = 0; i < 50; ++i) {
+                const int32_t slot = t * 5 + (i % 5);
+                install((t * 7 + i) % synthetic_experts::n_expert, slot);
+            }
+        });
+    }
+    for (auto & thread : threads) thread.join();
+    for (int t = 0; t < 4; ++t) {
+        for (int i = 45; i < 50; ++i) check((t * 7 + i) % synthetic_experts::n_expert, t * 5 + (i % 5));
+    }
+
+    // A failed read propagates and leaves the tier usable.
+    bool threw = false;
+    try {
+        uploader.install(0, 999999, experts.span(), families, 3, 0,
+            [](uint8_t *, size_t) -> size_t { throw std::runtime_error("read failed"); });
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    assert(threw);
+    install(3, 0);
+    check(3, 0);
+
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+
+int main() {
+    ggml_backend_load_all();
+    test_tier_policy();
+    test_tier_concurrent_load();
+    test_slot_map_upload();
+    std::cout << "test-les-expert-upload: OK\n";
+    return 0;
+}

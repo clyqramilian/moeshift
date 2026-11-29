@@ -12,6 +12,9 @@ public:
     ~llama_moe_slot_runtime();
 
     bool uses_layer(int layer) const;
+    /// Metal two-phase decode (resident experts first, missing ones after their reads).
+    /// False on other backends: decode then uses ordinary expert matmuls with installed slots.
+    bool resident_missing_decode() const;
     bool lookahead_prefetch_enabled() const;
     int  lookahead_prefetch_depth() const;
     /// 每层 decode 窗口宽度（slot 数）。0 = 未启用按层窗口。

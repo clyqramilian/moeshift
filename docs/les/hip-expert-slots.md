@@ -140,8 +140,13 @@ and a second backend instance on the slot device (`ggml_backend_dev_init`),
 which on HIP/CUDA has its own non-blocking stream: the **copy stream**.
 For each missing expert:
 
-1. `acquire` the tier entry; on a miss call the runtime's read function
-   (`readv_span` today; the platform I/O layer, `src/llama-pio.h`, later) and `publish`.
+1. `acquire` the tier entry; on a miss read the expert into it and `publish`.
+   The read uses the platform I/O layer (`src/llama-pio.h`): it reads the
+   sector-aligned superset (`llama_pio_aligned_span`) straight into the
+   4 KiB-aligned entry, so an unbuffered Windows handle needs no staging copy.
+   The span starts at the superset's `skip`; entries reserve 4 KiB of slack
+   for it, and a superset that runs past the end of the file is accepted once
+   the requested bytes have arrived.
 2. Under a copy mutex: `ggml_backend_tensor_set_async` for every family
    (`hipMemcpyAsync` H2D on the copy stream), then `ggml_backend_synchronize`.
 3. `release` the entry.
@@ -211,12 +216,22 @@ messages):
   experts through `les_expert_uploader` into CPU-backend slot tensors (hits,
   misses, eviction, concurrent readers) and compares every slot byte with a
   direct read of the file. Also unit-tests `les_host_tier`.
-- `test-les-protected-cache` still passes.
+- `test-les-protected-cache` still passes; the router tests pass on Linux,
+  including new checks for `LLAMA_MOE_IO_THREADS` and `LLAMA_MOE_RAM_CACHE_MIB`.
+- End to end on a synthetic 4-layer `qwen35moe` (F32, 32 experts, 4 used) with
+  prepared experts, `llama-completion`, CPU, `--no-mmap`: 64 greedy tokens are
+  identical to plain GGUF loading with prefetch off and on, with the server's
+  adaptive settings (`LLAMA_LES_DECODE_BANK=0`, `LLAMA_KV_GROW=1`) and with 6
+  protected slots. The same runs were repeated with the runtime forced
+  through `les_expert_uploader` (local test change, not committed): identical
+  output, and with a 64 MiB RAM tier 418 of 546 installs were tier hits.
 - mingw-w64 (GCC 13) syntax check of the new and changed files with
   `GGML_USE_HIP` defined.
 
 Not tested: anything on Windows, HIP, an AMD GPU or with a real model;
-`hipHostMalloc` behavior for multi-GB allocations on Windows; throughput.
+quantized expert types; prefetch hits (random synthetic weights make the
+predictions miss); `hipHostMalloc` behavior for multi-GB allocations on
+Windows; throughput.
 
 ## Risks to watch on real hardware
 
@@ -238,7 +253,14 @@ Not tested: anything on Windows, HIP, an AMD GPU or with a real model;
 5. **Prefill flushes the RAM tier.** A long prompt reads every expert of every
    layer per microbatch, which cycles the LRU tier; the first decode steps
    after a long prefill then miss the tier. Measure before adding a bypass.
-6. **Single-phase decode cost.** Without resident/missing overlap every miss
+6. **KV growth (`LLAMA_KV_GROW=1`, set by the worker).** It is
+   backend-agnostic: the context synchronizes, allocates a larger KV buffer
+   from the same (VRAM) buffer type and copies through 1 MiB host chunks. It
+   does not touch expert slots. During a growth step the old and the new KV
+   buffers coexist, so a long conversation can fail to grow near the 16 GB
+   limit ("KV grow: ... original buffers retained"); lower `ctx-size` or
+   protected slots if that appears. Not run on HIP.
+7. **Single-phase decode cost.** Without resident/missing overlap every miss
    is on the critical path. Expect decode speed to depend strongly on the hit
    rate (protected slots, RAM tier).
 
@@ -255,8 +277,4 @@ Not tested: anything on Windows, HIP, an AMD GPU or with a real model;
    resident experts while missing ones load) needs a CUDA/HIP `MUL_MAT_ID`
    that skips negative IDs and a device-side wait. Larger change; only after
    the single-phase path is correct and measured.
-3. **Unbuffered reads into the tier.** With the platform I/O layer
-   (`llama_pio_aligned_span`), read the sector-aligned superset straight into
-   the entry and return its `skip` as the lead; entries already reserve 4 KiB
-   of slack for this.
-4. **Prefill bypass for the RAM tier** if risk 5 shows up in measurements.
+3. **Prefill bypass for the RAM tier** if risk 5 shows up in measurements.

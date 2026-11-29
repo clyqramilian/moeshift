@@ -1712,7 +1712,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const bool split_situ = arch == LLM_ARCH_INKLING2_LOOP && type_op == LLM_FFN_SITU &&
         gate_up_exps && !gate_up_exps_b;
     if (llm_arch_supports_les(arch) && moe_decode_phase && n_tokens == 1 &&
-        moe_slots && !weight_before_ffn && down_exps && !down_exps_b &&
+        moe_slots && moe_slots->resident_missing_decode() && !weight_before_ffn && down_exps && !down_exps_b &&
         (split_swiglu || split_situ) && loras->empty()) {
         // Only this graph may emit signed readiness IDs; ordinary one-token prefill must not.
         static_assert(sizeof(ggml_map_custom1_op_params) <= GGML_MOE_SLOT_MARKER_PARAM*sizeof(int32_t));

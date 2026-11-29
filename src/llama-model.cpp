@@ -1754,6 +1754,11 @@ ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_l
 
     const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
     if (it == pimpl->alloc_only_buft.end()) {
+        // Only Metal offers an alloc-only buft. A discrete GPU's default buft is device memory, which
+        // is never wrapped around a file mapping, so expert slots can use it directly (filled by uploads).
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return ml.create_tensor_alloc(hparams, ggml_backend_dev_buffer_type(dev), tn.str(), ne, type);
+        }
         throw std::runtime_error(format(
             "%s: backend has no alloc-only buft, cannot synthesize stripped expert tensor '%s'",
             __func__, tn.str().c_str()));

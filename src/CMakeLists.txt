@@ -37,6 +37,7 @@ add_library(llama
             llama-moe-tensor-loader.cpp
             llama-moe-tensor-loader.h
             llama-moe-experts.cpp
+            llama-moe-expert-upload.cpp
             llama-moe-experts.h
             llama-moe-slot.cpp
             llama-moe-slot.h

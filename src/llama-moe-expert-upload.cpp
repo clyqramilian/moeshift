@@ -1,0 +1,105 @@
+#include "llama-moe-expert-upload.h"
+
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+
+static size_t les_align_up(size_t value, size_t align) {
+    return (value + align - 1) / align * align;
+}
+
+bool les_expert_uploader::required(const ggml_tensor * tensor) {
+    const ggml_backend_buffer_t buffer = tensor && tensor->view_src ? tensor->view_src->buffer
+                                                                    : (tensor ? tensor->buffer : nullptr);
+    return buffer != nullptr && !ggml_backend_buffer_is_host(buffer);
+}
+
+les_expert_uploader::les_expert_uploader(ggml_backend_dev_t dev, size_t max_span, size_t ram_bytes,
+                                         size_t min_entries) : dev(dev) {
+    if (!dev || max_span == 0 || min_entries == 0) {
+        throw std::invalid_argument("les_expert_uploader: invalid device or span");
+    }
+    // Room for an aligned superset of the span when reads bypass the OS cache.
+    const size_t entry_bytes = les_align_up(max_span, kAlign) + kAlign;
+    const size_t n_entries = std::max(min_entries, ram_bytes / entry_bytes);
+
+    copy = ggml_backend_dev_init(dev, nullptr);
+    if (!copy) {
+        throw std::runtime_error(std::string("MoE expert upload: cannot create a copy backend on ") +
+                                 ggml_backend_dev_name(dev));
+    }
+
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+    ggml_backend_buffer_type_t buft = host_buft ? host_buft : ggml_backend_cpu_buffer_type();
+    pool = ggml_backend_buft_alloc_buffer(buft, n_entries * entry_bytes + kAlign);
+    if (!pool) {
+        ggml_backend_free(copy);
+        throw std::runtime_error("MoE RAM tier: failed to allocate " +
+                                 std::to_string((n_entries * entry_bytes) >> 20) + " MiB");
+    }
+    // The CUDA/HIP host buffer type falls back to pageable CPU memory when pinning fails.
+    host_pinned = host_buft != nullptr && ggml_backend_buffer_get_type(pool) == host_buft;
+    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(pool);
+    base = (uint8_t *) les_align_up((size_t) base, kAlign);
+    tier.init(base, entry_bytes, n_entries);
+}
+
+les_expert_uploader::~les_expert_uploader() {
+    if (copy) {
+        ggml_backend_synchronize(copy);
+        ggml_backend_free(copy);
+    }
+    if (pool) {
+        ggml_backend_buffer_free(pool);
+    }
+}
+
+void les_expert_uploader::upload(const uint8_t * span, const les_upload_family * families, int n_families,
+                                 int32_t slot) {
+    std::lock_guard<std::mutex> lock(copy_mutex);
+    size_t bytes = 0;
+    for (int i = 0; i < n_families; ++i) {
+        const les_upload_family & family = families[i];
+        ggml_backend_tensor_set_async(copy, family.tensor, span + family.span_offset,
+                                      (size_t) slot * family.bytes, family.bytes);
+        bytes += family.bytes;
+    }
+    // Completed before the caller publishes the slot or returns slot IDs to the graph.
+    ggml_backend_synchronize(copy);
+    n_uploaded.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+bool les_expert_uploader::install(uint32_t file, uint64_t offset, size_t span,
+                                  const les_upload_family * families, int n_families, int32_t slot,
+                                  const read_fn & read) {
+    if (n_families <= 0 || slot < 0 || span + kAlign > tier.entry_size()) {
+        throw std::invalid_argument("les_expert_uploader: invalid install request");
+    }
+    for (int i = 0; i < n_families; ++i) {
+        const les_upload_family & family = families[i];
+        if (!family.tensor || family.span_offset + family.bytes > span) {
+            throw std::invalid_argument("les_expert_uploader: family outside the expert span");
+        }
+    }
+    les_host_tier::ref entry = tier.acquire({ file, offset });
+    if (!entry.hit) {
+        try {
+            entry.lead = read(entry.data, tier.entry_size());
+            if (entry.lead + span > tier.entry_size()) {
+                throw std::runtime_error("MoE expert read exceeded its RAM tier entry");
+            }
+        } catch (...) {
+            tier.abandon(entry.index);
+            throw;
+        }
+        tier.publish(entry.index, entry.lead);
+    }
+    try {
+        upload(entry.data + entry.lead, families, n_families, slot);
+    } catch (...) {
+        tier.release(entry.index);
+        throw;
+    }
+    tier.release(entry.index);
+    return !entry.hit;
+}
