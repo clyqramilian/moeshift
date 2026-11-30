@@ -1,5 +1,12 @@
 # MoEShift
 
+> [!NOTE]
+> This is an unofficial fork of [MoEShift](https://github.com/davide-troiani/moeshift),
+> not the upstream project, and it is not affiliated with the upstream maintainer.
+> It carries fixes that are not yet in upstream. Links, issue forms and the
+> Homebrew install below refer to upstream; `brew install` installs the upstream
+> release, not this fork.
+
 **Run a local language model that’s bigger than your Mac’s memory.**
 
 On Apple Silicon, MoEShift keeps the full model on your SSD and reads the
