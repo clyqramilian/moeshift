@@ -140,7 +140,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `timeout` | `600` seconds; HTTP read/write timeout for the public server, proxy and worker. Integer in `1..2147483`. Increase it for slow prompt processing or long non-streaming responses. |
 | `args.model`, `args.moe-experts` | First GGUF shard (required); matching expert directory/manifest for SSD profiles |
 | `args.alias` | Model ID; must equal its key under `models` |
-| `args.ctx-size`, `args.ctx-checkpoints` | `65536` tokens; `1` checkpoint |
+| `args.ctx-size`, `args.ctx-checkpoints` | `65536` tokens; `1` checkpoint. Use `2` with coding agents and other multi-turn clients, see [context checkpoints](#context-checkpoints-and-multi-turn-clients). |
 | `args.threads` | `10` CPU threads for Qwen and `8` for Inkling |
 | `args.prefill-max-tokens` | `3072` tokens per prefill microbatch |
 | `args.moe-prefill-bank`, `args.moe-decode-bank` | `512` for Flash Next, `256` for Qwen3.6 and `128` for Inkling. Larger prefill banks use more RAM. All presets retain `0` shared slots during decode. |
@@ -162,6 +162,30 @@ Use the argument names as CLI overrides (`--ctx-size`, `--threads`, etc.).
 `--moe-decode-window` and `--moe-protected-slots`. Other environment entries are
 set in the model configuration. Stop with Ctrl-C. The worker, its readers and the GPU
 keepalive terminate with the server, including after a forced server exit.
+
+### Context checkpoints and multi-turn clients
+
+Qwen3.6 and Flash Next keep recurrent state that cannot be rewound. A request that
+changes earlier parts of the conversation resumes from the last context checkpoint
+before the first changed token; without one, the whole prompt is processed again.
+Qwen chat templates show the reasoning of earlier assistant messages only until the
+next user message, so every new user message changes the prompt right after the
+previous user message. Notices that agents send in the user role count as user
+messages; tool results do not.
+
+With `ctx-checkpoints: 1` the only checkpoint is near the end of the previous
+prompt, and each new user message processes the whole conversation again. With
+`2` or more, the checkpoint before the latest user message is kept, and a new user
+message processes the conversation again only from the previous user message. Values above
+`2` add checkpoints near the end of the prompt and do not change this.
+
+Each checkpoint is a copy of the recurrent state of one conversation in host memory,
+so one more checkpoint costs the size the server logs as
+`created context checkpoint … size = … MiB`. For Qwen3.6 that is, summed over the
+recurrent layers,
+`((conv kernel − 1) × (inner size + 2 × groups × state size) + state size × inner size) × 4`
+bytes; Flash Next keeps additional recurrent state. Saved conversations under
+`cache-ram` include their checkpoints and count toward that limit.
 
 The installed template is `share/moeshift/moeshift.json`. Guided setup writes only the selected model configuration. Manual setup copies both example model configurations and prints the config location. File paths in the generated model configuration are absolute. Downloaded GGUFs and experts live under `~/.moeshift/models/<model-id>/`; local GGUFs stay in place.
 
