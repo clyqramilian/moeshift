@@ -8,6 +8,7 @@
 #include "llama.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "substring-constraint.h"
 #include "server-common.h"
 
 using json = nlohmann::ordered_json;
@@ -512,6 +513,45 @@ task_params server_task::params_from_json_cmpl(
                 params.sampling.reasoning_budget_start.size(),
                 params.sampling.reasoning_budget_end.size(),
                 params.sampling.reasoning_budget_forced.size());
+        }
+    }
+
+    // MoEShift extension: keep one tool-call argument (e.g. oldString) a substring of the file named by another
+    {
+        const auto ext = data.find("moeshift");
+        if (ext != data.end() && !ext->is_object()) {
+            throw std::runtime_error("Error: \"moeshift\" must be an object");
+        }
+        const auto sc = ext != data.end() ? ext->find("substring_constraint") : data.end();
+        if (ext != data.end() && sc != ext->end()) {
+            const auto & obj = *sc;
+            auto string_field = [&](const char * key) {
+                const auto it = obj.is_object() ? obj.find(key) : obj.end();
+                if (it == obj.end() || !it->is_string() || it->get<std::string>().empty()) {
+                    throw std::runtime_error(std::string("Error: moeshift.substring_constraint.") + key + " must be a non-empty string");
+                }
+                return it->get<std::string>();
+            };
+            auto constraint = std::make_shared<common_substring_constraint_params>();
+            constraint->path_arg = string_field("path_argument");
+            constraint->text_arg = string_field("text_argument");
+            const auto files = obj.find("files");
+            if (files == obj.end() || !files->is_object()) {
+                throw std::runtime_error("Error: moeshift.substring_constraint.files must be an object of path: contents");
+            }
+            for (const auto & [path, contents] : files->items()) {
+                if (!contents.is_string()) {
+                    throw std::runtime_error("Error: moeshift.substring_constraint.files values must be strings");
+                }
+                if (contents.get_ref<const std::string &>().size() > COMMON_SUBSTRING_CONSTRAINT_MAX_FILE) {
+                    SRV_WRN("substring constraint: %s exceeds %zu bytes, not constrained\n", path.c_str(), COMMON_SUBSTRING_CONSTRAINT_MAX_FILE);
+                    continue;
+                }
+                constraint->files.emplace(path, contents.get<std::string>());
+            }
+            if (!constraint->files.empty()) {
+                params.sampling.substring_constraint = std::move(constraint);
+            }
         }
     }
 
