@@ -102,6 +102,8 @@ add_library(${TARGET}
     sampling.h
     speculative.cpp
     speculative.h
+    substring-constraint.cpp
+    substring-constraint.h
     unicode.cpp
     unicode.h
     jinja/lexer.cpp

@@ -4,6 +4,7 @@
 #include "fit.h"
 #include "log.h"
 #include "reasoning-budget.h"
+#include "substring-constraint.h"
 
 #include "ggml.h"
 
@@ -113,6 +114,7 @@ struct common_sampler {
 
     struct llama_sampler * grmr;
     struct llama_sampler * rbudget;
+    struct llama_sampler * sconstr; // substring constraint for a tool-call argument
     struct llama_sampler * chain;
 
     ring_buffer<llama_token> prev;
@@ -124,6 +126,7 @@ struct common_sampler {
     void reset() {
         prev.clear();
 
+        llama_sampler_reset(sconstr);
         llama_sampler_reset(chain);
     }
 
@@ -307,6 +310,11 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         }
     }
 
+    llama_sampler * sconstr = nullptr;
+    if (params.substring_constraint && !params.substring_constraint->files.empty()) {
+        sconstr = common_substring_constraint_init(vocab, params.substring_constraint);
+    }
+
     if (params.has_logit_bias()) {
         samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), params.logit_bias.size(), params.logit_bias.data()));
     }
@@ -398,10 +406,17 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         params.backend_sampling = false;
     }
 
+    if (sconstr && params.backend_sampling) {
+        LOG_WRN("%s: backend sampling is not compatible with the substring constraint, disabling\n", __func__);
+
+        params.backend_sampling = false;
+    }
+
     auto * result = new common_sampler {
         /* .params  = */ params,
         /* .grmr    = */ grmr,
         /* .rbudget = */ rbudget,
+        /* .sconstr = */ sconstr,
         /* .chain   = */ chain,
         /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
         /* .cur     = */ {},
@@ -418,6 +433,7 @@ void common_sampler_free(struct common_sampler * gsmpl) {
 
     llama_sampler_free(gsmpl->grmr);
     llama_sampler_free(gsmpl->rbudget);
+    llama_sampler_free(gsmpl->sconstr);
     llama_sampler_free(gsmpl->chain);
 
     delete gsmpl;
@@ -447,6 +463,9 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
 
     // grammar_should_apply() checks the reasoning budget state, so calculate this before we accept
     const auto accept_grammar = is_generated && grammar_should_apply(gsmpl);
+    const auto reasoning_active = gsmpl->rbudget &&
+        common_reasoning_budget_get_state(gsmpl->rbudget) != REASONING_BUDGET_IDLE &&
+        common_reasoning_budget_get_state(gsmpl->rbudget) != REASONING_BUDGET_DONE;
 
     if (gsmpl->rbudget && is_generated) {
         llama_sampler_accept(gsmpl->rbudget, token);
@@ -454,6 +473,11 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
 
     if (gsmpl->grmr && accept_grammar) {
         llama_sampler_accept(gsmpl->grmr, token);
+    }
+
+    // follows tool calls in generated text outside a reasoning block
+    if (gsmpl->sconstr && is_generated && !reasoning_active) {
+        llama_sampler_accept(gsmpl->sconstr, token);
     }
 
     llama_sampler_accept(gsmpl->chain, token);
@@ -474,6 +498,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
+        /* .sconstr = */ llama_sampler_clone(gsmpl->sconstr),
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
         /* .prev    = */ gsmpl->prev,
         /* .cur     = */ gsmpl->cur,
@@ -544,6 +569,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     auto & grmr  = gsmpl->grmr;
     auto & rbudget = gsmpl->rbudget;
+    auto & sconstr = gsmpl->sconstr;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
@@ -578,22 +604,30 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         llama_sampler_apply(grmr, &cur_p);
     }
 
+    if (grammar_first && sconstr) {
+        llama_sampler_apply(sconstr, &cur_p);
+    }
+
     llama_sampler_apply(chain, &cur_p);
 
     id = cur_p.data[cur_p.selected].id;
 
-    if (grammar_first || !grammar_should_apply(gsmpl)) {
+    if (grammar_first) {
         return id;
     }
 
-    // check if it the sampled token fits the grammar (grammar-based rejection sampling)
+    // check if the sampled token fits the grammar and the substring constraint (rejection sampling)
     {
-        llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
-        llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
+        bool is_valid = !sconstr || common_substring_constraint_allows(sconstr, id);
 
-        llama_sampler_apply(grmr, &single_token_data_array);
+        if (is_valid && grammar_should_apply(gsmpl)) {
+            llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
+            llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
 
-        const bool is_valid = single_token_data_array.data[0].logit != -INFINITY;
+            llama_sampler_apply(grmr, &single_token_data_array);
+
+            is_valid = single_token_data_array.data[0].logit != -INFINITY;
+        }
         if (is_valid) {
             return id;
         }
@@ -607,6 +641,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     if (grammar_should_apply(gsmpl)) {
         llama_sampler_apply(grmr,  &cur_p);
+    }
+
+    if (sconstr) {
+        llama_sampler_apply(sconstr, &cur_p);
     }
 
     llama_sampler_apply(chain, &cur_p);

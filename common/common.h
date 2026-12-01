@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 #include <map>
+#include <memory>
 #include <algorithm>
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
@@ -279,6 +280,9 @@ struct common_params_sampling {
     std::vector<llama_token> reasoning_budget_end;             // end tag token sequence
     std::vector<llama_token> reasoning_budget_forced;          // forced sequence (message + end tag)
     std::string              reasoning_budget_message;         // message injected before end tag when budget exhausted
+
+    // MoEShift: keep one tool-call argument a substring of a file sent with the request
+    std::shared_ptr<const struct common_substring_constraint_params> substring_constraint;
 
     bool backend_sampling = false;
 
