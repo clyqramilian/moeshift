@@ -166,3 +166,10 @@ keepalive terminate with the server, including after a forced server exit.
 The installed template is `share/moeshift/moeshift.json`. Guided setup writes only the selected model configuration. Manual setup copies both example model configurations and prints the config location. File paths in the generated model configuration are absolute. Downloaded GGUFs and experts live under `~/.moeshift/models/<model-id>/`; local GGUFs stay in place.
 
 An invalid user configuration can be reconfigured interactively. MoEShift reports the reason and saves the original next to the replacement. For unattended startup, supply an existing configuration or pass `--config FILE`.
+
+## Request extension: exact `oldString` for edits
+
+Clients may send `moeshift.substring_constraint` with a chat or completion request to
+keep a tool argument such as `oldString` an exact substring of a file they send along.
+It is per request and needs no configuration; requests without it are unaffected. See
+[edit substring constraint](../docs/les/edit-substring-constraint.md).
