@@ -5455,6 +5455,32 @@ static void test_template_generation_prompt() {
     }
 }
 
+// Qwen renders tool results as user turns; the last user span must be the last actual user message
+static void test_message_spans_tool_responses() {
+    LOG_DBG("%s\n", __func__);
+
+    common_chat_msg tool_msg;
+    tool_msg.role         = "tool";
+    tool_msg.tool_name    = "special_function";
+    tool_msg.tool_call_id = "call0";
+    tool_msg.content      = "Sunny";
+
+    common_chat_templates_inputs inputs;
+    inputs.messages = { message_user, message_assist_call, tool_msg };
+
+    auto tmpls  = read_templates("models/templates/Qwen3.5-4B.jinja");
+    auto params = common_chat_templates_apply(tmpls.get(), inputs);
+
+    std::vector<std::string> roles;
+    for (const auto & span : params.message_spans) {
+        roles.push_back(span.role);
+    }
+    assert_equals(std::string("user,assistant,tool,assistant"), string_join(roles, ","));
+    assert_equals<size_t>(0, params.message_spans[0].pos);
+    assert_equals(std::string("<|im_start|>user\n<tool_response>"),
+                  params.prompt.substr(params.message_spans[2].pos, 32));
+}
+
 // Test the developer role to system workaround with a simple mock template
 static void test_developer_role_to_system_workaround() {
     LOG_DBG("%s\n", __func__);
@@ -5650,6 +5676,7 @@ int main(int argc, char ** argv) {
         test_convert_responses_to_chatcmpl();
         test_developer_role_to_system_workaround();
         test_template_generation_prompt();
+        test_message_spans_tool_responses();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';
     }

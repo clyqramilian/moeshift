@@ -2539,6 +2539,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
             delimiters.push_back({ "assistant", autoparser.assistant_start });
         }
         if (!autoparser.user_start.empty()) {
+            // Qwen templates render tool results as user turns wrapped in <tool_response>; they are not
+            // a new query, so keep them out of the user role (the first matching delimiter wins)
+            delimiters.push_back({ "tool", autoparser.user_start + "\n<tool_response>" });
             delimiters.push_back({ "user", autoparser.user_start });
         }
 
