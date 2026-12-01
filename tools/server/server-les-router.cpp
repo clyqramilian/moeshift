@@ -245,7 +245,7 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         "LLAMA_GPU_KEEPALIVE", "LLAMA_MOE_DECODE_WINDOW", "LLAMA_MOE_LOOKAHEAD_PREFETCH",
         "LLAMA_MOE_PREFETCH_READ", "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
         "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET",
-        "LLAMA_MOE_DECODE_HANDOFF"};
+        "LLAMA_MOE_DECODE_HANDOFF", "LLAMA_MOE_SWEEP"};
     for (const auto & entry : models.items()) {
         scalar(entry.key());
         check_keys(entry.value(), {"args", "env"});
@@ -287,6 +287,11 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         if (env.contains("LLAMA_MOE_DECODE_HANDOFF")) {
             const auto handoff = scalar(env.at("LLAMA_MOE_DECODE_HANDOFF"));
             require(handoff == "0" || handoff == "1" || handoff == "2", "LLAMA_MOE_DECODE_HANDOFF must be 0, 1 or 2");
+        }
+        if (env.contains("LLAMA_MOE_SWEEP")) {
+            // The worker opens this path itself; a relative path would depend on its working directory.
+            require(std::filesystem::path(scalar(env.at("LLAMA_MOE_SWEEP"))).is_absolute(),
+                    "LLAMA_MOE_SWEEP must be an absolute file path");
         }
         if (env.contains("LLAMA_MOE_PROTECTED_SLOTS") && scalar(env.at("LLAMA_MOE_PROTECTED_SLOTS")) != "0") {
             require(env.contains("LLAMA_MOE_DECODE_WINDOW") && scalar(env.at("LLAMA_MOE_DECODE_WINDOW")) == "12" &&

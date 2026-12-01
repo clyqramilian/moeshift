@@ -292,6 +292,30 @@ class RouterTest(RouterFixture):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(b"LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH must be an integer in 0..16", result.stderr)
 
+    def test_expert_sweep_path(self):
+        self.stop()
+        sweep = str(self.root / "sweep.txt")
+        self.config["models"]["a"]["env"]["LLAMA_MOE_SWEEP"] = sweep
+        self.path.write_text(json.dumps(self.config))
+        self.proc = subprocess.Popen([BINARY, "--config", str(self.path)],
+                                     env=dict(os.environ, MOESHIFT_ROUTER_TEST_LOG=str(self.events)),
+                                     stdout=self.log, stderr=self.log)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                if self.request("GET", "/health")[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        self.assertEqual(self.infer("a")["env"]["LLAMA_MOE_SWEEP"], sweep)
+        self.stop()
+        self.config["models"]["a"]["env"]["LLAMA_MOE_SWEEP"] = "sweep.txt"
+        self.path.write_text(json.dumps(self.config))
+        result = subprocess.run([BINARY, "--config", str(self.path)], capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"LLAMA_MOE_SWEEP must be an absolute file path", result.stderr)
+
     def test_host_and_port_default(self):
         del self.config["host"], self.config["port"]
         self.path.write_text(json.dumps(self.config))
