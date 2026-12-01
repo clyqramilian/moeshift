@@ -638,12 +638,14 @@ void join_demand() {
 
 install_timing start_demand(
     layer_state & state,
-    const std::vector<pending_install> & pending
+    const std::vector<pending_install> & pending,
+    int trace_layer
 ) {
 
 #ifndef GGML_USE_METAL
     GGML_UNUSED(state);
     GGML_UNUSED(pending);
+    GGML_UNUSED(trace_layer);
     throw std::runtime_error("moeshift: asynchronous expert reads require Metal");
 #else
     for (const auto & binding : state.dec_bindings) {
@@ -680,7 +682,7 @@ install_timing start_demand(
         state.demand_ready.store(false, std::memory_order_relaxed);
     }
     demand_thread = std::thread([
-        this, &state, pending, epoch, demand_ticket,
+        this, &state, pending, epoch, demand_ticket, trace_layer,
         next_layer = demand_next_layer,
         next = std::move(demand_next)
     ] {
@@ -695,6 +697,9 @@ install_timing start_demand(
 
             if (!state.loop_peers.empty()) {
                 state.demand_ready.store(true, std::memory_order_release);
+            }
+            if (sweep_done) {
+                sweep_done[(size_t) trace_layer].store(now_ns(), std::memory_order_release);
             }
             les_io_signal(demand_ticket, epoch);
 
@@ -1390,6 +1395,7 @@ install_timing start_demand(
         log_io("final");
         report_merge();
         if (sweep_fp) {
+            sweep_flush_step();
             fclose(sweep_fp);
             sweep_fp = nullptr;
         }
@@ -2283,6 +2289,26 @@ install_timing start_demand(
     FILE * sweep_fp = nullptr;
     std::vector<std::vector<int32_t>> sweep_pred;   // sweep_pred[L] = 给层 L 的预测（来自层 L-1）
 
+    // Records of the current step. Decode reads finish after process() returns, so a step is
+    // written when the next one begins (or at shutdown). See docs/les/harness-hints.md.
+    struct sweep_layer {
+        bool set = false;
+        int32_t miss = 0;
+        int32_t unique = 0;
+        int64_t t_start = 0;   // process() entry, steady ns
+        int64_t t_issue = 0;   // after slot assignment: reads issued (decode) or done (prefill)
+        int64_t read_ns = -1;  // synchronous install wall time; -1 for asynchronous reads
+        std::string ids;       // preformatted E:/P:/H: fields
+    };
+    std::vector<sweep_layer> sweep_step;
+    std::unique_ptr<std::atomic<int64_t>[]> sweep_done;   // asynchronous read completion per layer
+    bool sweep_decode = false;
+    uint64_t sweep_idx = 0;
+    int sweep_tokens = 0;
+    int64_t sweep_t0 = 0;
+    int64_t sweep_open = 0;
+    int64_t sweep_wall_ms = 0;
+
     // ── 缓存预热表（LLAMA_MOE_PREWARM=<path>）────────────────────────────
     // 文件：每行一层，行号 = 模型层号（与 sweep dump 的 `L<layer>` 同一编号），
     // 行内是逗号/空白分隔的专家 id（`#` 起注释，空行/注释行不占层号）。
@@ -2374,41 +2400,108 @@ install_timing start_demand(
             return;
         }
         sweep_pred.assign(layers.size(), {});
-        fprintf(sweep_fp, "# layer real_experts | predicted_experts(desc)\n");
-        moe_log("sweep: 记录到 %s（每 decode 步每层一行）", path);
+        sweep_step.assign(layers.size(), {});
+        sweep_done.reset(new std::atomic<int64_t>[layers.size()]);
+        for (size_t il = 0; il < layers.size(); ++il) {
+            sweep_done[il].store(0, std::memory_order_relaxed);
+        }
+        sweep_open = now_ns();
+        int32_t slots = 0;   // decode slots per layer: window, prefetch and protected tier
+        for (const auto & st : layers) {
+            slots = std::max(slots, st.window_width);
+        }
+        fprintf(sweep_fp, "# moeshift expert sweep v2 layers=%zu experts=%d window=%d slots=%d\n",
+                layers.size(), (int) n_expert, (int) decode_window, (int) slots);
+        moe_log("sweep: 记录到 %s（每步每层一行）", path);
     }
 
-    void sweep_write(int layer, const std::vector<int32_t> & used, const std::vector<int32_t> & pred) {
-        if (!sweep_fp) {
-            return;
+    static void sweep_ids(std::string & out, const char * tag, const std::vector<int32_t> & ids) {
+        out += tag;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            out += format(i ? ",%d" : "%d", ids[i]);
         }
-        fprintf(sweep_fp, "L%d E:", layer);
-        for (size_t i = 0; i < used.size(); ++i) {
-            fprintf(sweep_fp, "%s%d", i ? "," : "", used[i]);
-        }
-        fprintf(sweep_fp, " P:");
-        for (size_t i = 0; i < pred.size(); ++i) {
-            fprintf(sweep_fp, "%s%d", i ? "," : "", pred[i]);
-        }
-        fprintf(sweep_fp, "\n");
     }
 
-    /// prefill 时记录**最后一个 token** 用的专家（`P<layer> E:...`）。
-    ///
-    /// 用途：验证「prefill 能否给 decode 留一份初始缓存」。
-    /// prefill 每层要用 100+ 个专家，装不进按层窗口（c=24），所以 prefill 必须用
-    /// 整块 bank、逐层清空 —— 结束时 bank 里只剩最后一层的数据。但**最后一个 token
-    /// 用的 8 个专家是 decode 第一步最可能的邻居**，可以单独留下来当种子。
-    void sweep_write_prefill(int layer, const int32_t * ids, int n_ids, int n_tokens) {
-        if (!sweep_fp || n_tokens <= 0) {
+    /// Records one layer of the current step. Decode lists the experts used (E) and the
+    /// experts predicted for this layer by the previous one (P). Prefill lists the last
+    /// token's experts (E, candidates for seeding the decode windows) and a histogram of all
+    /// tokens' experts (H, expert:count).
+    void sweep_record(int layer, bool decode, int n_tokens, const std::vector<int32_t> & experts,
+                      const std::vector<uint8_t> & requested, int n_miss, int n_unique,
+                      int64_t t_start, int64_t read_ns) {
+        if (!sweep_fp || layer < 0 || layer >= (int) sweep_step.size()) {
             return;
         }
-        const int32_t * last = ids + (size_t) (n_tokens - 1) * n_ids;
-        fprintf(sweep_fp, "P%d E:", layer);
-        for (int i = 0; i < n_ids; ++i) {
-            fprintf(sweep_fp, "%s%d", i ? "," : "", last[i]);
+        if (layer == 0) {
+            sweep_flush_step();
+            sweep_decode = decode;
+            sweep_idx = decode ? n_decode_step : n_prefill_ubatch;
+            sweep_tokens = n_tokens;
+            sweep_t0 = t_start;
+            sweep_wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+        } else if (sweep_t0 == 0) {
+            return;   // the step started before the sweep could see layer 0
         }
-        fprintf(sweep_fp, "\n");
+        auto & rec = sweep_step[(size_t) layer];
+        rec = sweep_layer{};
+        rec.set = true;
+        rec.miss = n_miss;
+        rec.unique = n_unique;
+        rec.t_start = t_start;
+        rec.t_issue = now_ns();
+        rec.read_ns = read_ns;
+        if (decode) {
+            std::vector<int32_t> used;
+            for (int32_t e = 0; e < n_expert; ++e) {
+                if (requested[(size_t) e]) {
+                    used.push_back(e);
+                }
+            }
+            sweep_ids(rec.ids, "E:", used);
+            sweep_ids(rec.ids, " P:", sweep_pred[(size_t) layer]);
+            return;
+        }
+        const size_t n_used = n_tokens > 0 ? experts.size() / (size_t) n_tokens : 0;
+        sweep_ids(rec.ids, "E:", std::vector<int32_t>(experts.end() - n_used, experts.end()));
+        std::vector<int32_t> counts((size_t) n_expert, 0);
+        for (int32_t e : experts) {
+            counts[(size_t) e]++;
+        }
+        rec.ids += " H:";
+        bool first = true;
+        for (int32_t e = 0; e < n_expert; ++e) {
+            if (counts[(size_t) e]) {
+                rec.ids += format(first ? "%d:%d" : ",%d:%d", e, counts[(size_t) e]);
+                first = false;
+            }
+        }
+    }
+
+    /// Writes the previous step. Times are microseconds from the step's first process() call:
+    /// ts = process() entry, ti = after slot assignment, td = asynchronous read completion (-1 if none),
+    /// rd = synchronous install wall time (-1 if the reads were asynchronous).
+    void sweep_flush_step() {
+        if (!sweep_fp || sweep_t0 == 0) {
+            return;
+        }
+        const auto us = [this](int64_t t) { return (long long) ((t - sweep_t0) / 1000); };
+        fprintf(sweep_fp, "S %s step=%llu tokens=%d t=%lld wall_ms=%lld\n",
+                sweep_decode ? "decode" : "prefill", (unsigned long long) sweep_idx, sweep_tokens,
+                (long long) ((sweep_t0 - sweep_open) / 1000), (long long) sweep_wall_ms);
+        for (size_t il = 0; il < sweep_step.size(); ++il) {
+            auto & rec = sweep_step[il];
+            const int64_t done = sweep_done[il].exchange(0, std::memory_order_acquire);
+            if (!rec.set) {
+                continue;
+            }
+            fprintf(sweep_fp, "L%zu %s m=%d u=%d ts=%lld ti=%lld td=%lld rd=%lld\n",
+                    il, rec.ids.c_str(), rec.miss, rec.unique, us(rec.t_start), us(rec.t_issue),
+                    done > 0 ? us(done) : -1LL, rec.read_ns < 0 ? -1LL : (long long) (rec.read_ns / 1000));
+            rec.set = false;
+        }
+        fflush(sweep_fp);
+        sweep_t0 = 0;
     }
 
     std::vector<ggml_backend_buffer_t> expert_buffers() const {
@@ -2674,6 +2767,7 @@ void llama_moe_slot_runtime::process(
         const ggml_tensor * expert_ids,
         ggml_tensor * slot_ids,
         const ggml_tensor * lookahead_pred) {
+    const int64_t sweep_start = pimpl->sweep_fp ? now_ns() : 0;
     // A layer owns its read job. The previous layer is synchronized by its GPU dependency.
     if (expert_ids->ne[1] > pimpl->window_max_rows) pimpl->join_demand();
     pimpl->demand_next_layer = -1;
@@ -3014,7 +3108,7 @@ void llama_moe_slot_runtime::process(
     const bool read_pack = pipelined_prefill && (dense_prefill || pimpl->prefill_layer == layer);
     const llama_moe_slot_runtime::impl::install_timing timing =
         (window_mode && !pending.empty())
-        ? pimpl->start_demand(state, pending)
+        ? pimpl->start_demand(state, pending, layer)
         : read_pack
             ? pimpl->install_prefill_pipeline(layer, pending, dense_prefill)
             : pimpl->install_pending(state, pending, window_mode);
@@ -3028,24 +3122,6 @@ void llama_moe_slot_runtime::process(
         const auto st = llama_moe_slot_runtime::impl::accumulate_runs(pending);
         llama_moe_slot_runtime::impl::add_runs(pimpl->cur.runs, st);
         llama_moe_slot_runtime::impl::add_runs(pimpl->g_runs, st);
-    }
-
-    // 命中率扫描：decode 记录整批的 E（真实用到）；prefill 只记**最后一个 token** 的 E
-    // （用于判断 prefill 能否给 decode 留初始缓存）。
-    if (pimpl->sweep_fp) {
-        if (decode) {
-            std::vector<int32_t> used;
-            used.reserve(32);
-            for (int32_t e = 0; e < pimpl->n_expert; ++e) {
-                if (requested[e]) {
-                    used.push_back(e);
-                }
-            }
-            pimpl->sweep_write(layer, used, pimpl->sweep_pred[layer]);
-        } else {
-            pimpl->sweep_write_prefill(layer, experts.data(),
-                                       (int) expert_ids->ne[0], (int) expert_ids->ne[1]);
-        }
     }
 
     const int n_tokens = (int) expert_ids->ne[1];
@@ -3066,6 +3142,12 @@ void llama_moe_slot_runtime::process(
         }
         pimpl->cur.n_tokens = n_tokens;
         pimpl->cur.n_used = n_used;
+    }
+
+    if (pimpl->sweep_fp) {
+        const bool async_read = window_mode && !pending.empty();
+        pimpl->sweep_record(layer, decode, n_tokens, experts, requested, n_miss, n_unique,
+                            sweep_start, async_read ? -1 : timing.wall_ns);
     }
 
     pimpl->cur.n_layers++;
