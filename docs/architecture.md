@@ -16,13 +16,17 @@ localhost server.
 
 | GGUF architecture | Tested model | Model-specific graph |
 |---|---|---|
-| `qwen4exp` | Qwen 3.8 Flash Next | Hybrid attention, hyper-connections, sparse-attention indexer and optional PLE |
+| `qwen4exp` | Qwen 3.8 Flash Next, Qwen4-35B-A3B | Hybrid attention, hyper-connections, sparse-attention indexer and optional PLE |
 | `qwen35moe` | Qwen3.6-35B-A3B | Hybrid attention with standard residual connections and RMS normalization |
 | `inkling2_loop` | Inkling 2 Mini | Block attention residuals, relative-position attention, short convolutions and a three-pass loop |
 
 The three architectures share expert loading, mixed-quantization prefill banks, adaptive phase
 changes, protected decode caching and Metal resident/missing execution.
 Appended Qwen3.6 MTP blocks are excluded from main-model expert scheduling.
+Qwen4Exp GGUFs with an appended MTP block load as their main stack: the block's tensors are
+skipped and its experts are not extracted. GGUFs converted by current llama.cpp store some
+matrices that share an input as one merged weight; the graph runs one matrix multiplication
+and splits the result. Separate weights, as in the GSQ-RCO Flash Next files, still load.
 Inkling uses 48 successive layer visits over 24 physical blocks. The repeated
 visits share source weights and decode windows. Each visit keeps its own KV
 cache and convolution state.

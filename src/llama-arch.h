@@ -432,6 +432,10 @@ enum llm_tensor {
     LLM_TENSOR_HC_FFN_DOWN,    // qwen4exp
     LLM_TENSOR_HC_FFN_UP,      // qwen4exp
     LLM_TENSOR_HC_FFN_INJECT,  // qwen4exp
+    LLM_TENSOR_HC_ATTN_DOWN_INJECT, // qwen4exp: hc_attn_down rows, then hc_attn_inject rows
+    LLM_TENSOR_HC_FFN_DOWN_INJECT,  // qwen4exp: hc_ffn_down rows, then hc_ffn_inject rows
+    LLM_TENSOR_ATTN_QKV_GATE,       // qwen4exp: attn_qkv rows, then attn_gate rows
+    LLM_TENSOR_SSM_BETA_ALPHA_CAT,  // qwen4exp: ssm_beta rows, then ssm_alpha rows
     LLM_TENSOR_PLE_KEY,        // qwen4exp
     LLM_TENSOR_PLE_VALUE,      // qwen4exp
     LLM_TENSOR_PLE_NORM_KEY,   // qwen4exp

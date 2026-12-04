@@ -111,6 +111,11 @@ def collect_entries(model_paths: list[Path], layers: set[int] | None) -> tuple[l
     arch = str(scalar(first, "general.architecture", "unknown"))
     expert_count = int(scalar(first, f"{arch}.expert_count", 0))
     expert_used = int(scalar(first, f"{arch}.expert_used_count", 0))
+    # qwen4exp never runs appended MTP blocks, so their experts stay in the GGUF
+    main_layers = None
+    n_mtp = int(scalar(first, f"{arch}.nextn_predict_layers", 0))
+    if arch == "qwen4exp" and n_mtp > 0:
+        main_layers = int(scalar(first, f"{arch}.block_count")) - n_mtp
     entries: list[dict[str, Any]] = []
 
     for shard_index, (path, reader) in enumerate(zip(model_paths, readers)):
@@ -120,6 +125,8 @@ def collect_entries(model_paths: list[Path], layers: set[int] | None) -> tuple[l
                 continue
             layer, family = parsed
             if layers is not None and layer not in layers:
+                continue
+            if main_layers is not None and layer >= main_layers:
                 continue
 
             shape = [int(value) for value in tensor.shape.tolist()]

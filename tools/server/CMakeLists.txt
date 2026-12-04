@@ -102,6 +102,7 @@ endif()
 
 install(TARGETS moeshift RUNTIME DESTINATION bin COMPONENT moeshift)
 install(FILES ${CMAKE_SOURCE_DIR}/configs/moeshift.json ${CMAKE_SOURCE_DIR}/configs/inkling-2-mini.json
+    ${CMAKE_SOURCE_DIR}/configs/qwen4-35b-a3b.json
     DESTINATION share/moeshift COMPONENT moeshift)
 install(FILES ${CMAKE_SOURCE_DIR}/tools/moe/experts.py ${CMAKE_SOURCE_DIR}/tools/moe/onboarding.py
     DESTINATION share/moeshift/tools/moe COMPONENT moeshift)

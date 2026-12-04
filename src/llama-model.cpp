@@ -1703,7 +1703,9 @@ int llama_model_base::weight_layer_slot(int bid) const {
 }
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
-    const buft_list_t * buft_list_layer = tn.bid == -1 ? nullptr : pimpl->dev_layer.at(weight_layer_slot(tn.bid)).buft_list;
+    // a skipped tensor is never allocated, so a block past n_layer (a qwen4exp MTP block) needs no device
+    const bool skipped_block = tn.bid != -1 && (flags & TENSOR_SKIP) && (size_t) weight_layer_slot(tn.bid) >= pimpl->dev_layer.size();
+    const buft_list_t * buft_list_layer = tn.bid == -1 || skipped_block ? nullptr : pimpl->dev_layer.at(weight_layer_slot(tn.bid)).buft_list;
     return ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);

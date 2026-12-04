@@ -2,7 +2,8 @@
 
 The wizard uses the following SSD presets. The [standard template](moeshift.json)
 contains the Qwen profiles. The [Inkling template](inkling-2-mini.json) is also
-available as a standalone config.
+available as a standalone config. The [Qwen4-35B-A3B template](qwen4-35b-a3b.json) is a
+standalone config for manual setup; it is not a wizard preset.
 
 | Model ID and alias | Prefill slots | Protected slots per layer or visit |
 |---|---:|---:|
@@ -54,6 +55,7 @@ below to configure a model outside the wizard.
    |---|---|
    | ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF · IQ3_XXS | [Shard 1](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf?download=true) and [shard 2](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf?download=true) |
    | unsloth/Qwen3.6-35B-A3B-GGUF · UD-Q6_K_XL | [Single GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf?download=true) |
+   | unsloth/Qwen4-35B-A3B-GGUF · UD-Q4_K_XL | [Shard 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf?download=true) and [shard 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf?download=true) (n-gram table) |
 
 2. Prepare and verify the experts. For a Homebrew install, the example below
    assumes the Qwen3.6 GGUF is in Downloads. Adjust `MODEL` for your file
@@ -75,7 +77,9 @@ below to configure a model outside the wizard.
    open -e "${XDG_CONFIG_HOME:-$HOME/.config}/moeshift/config.json"
    ```
 
-   Under `models`, find your model ID from the table above. In its `args`,
+   Under `models`, find your model ID from the table above. For Qwen4-35B-A3B,
+   first copy the `qwen4-35b-a3b-q4-xl` entry from the
+   [Qwen4-35B-A3B template](qwen4-35b-a3b.json) into `models`. In its `args`,
    replace `model` with the full GGUF path and `moe-experts` with the full path
    to the folder containing `manifest.json`. Use actual paths in JSON:
    `~` and `$HOME` are shell shortcuts and are not expanded there.
@@ -143,7 +147,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `args.ctx-size`, `args.ctx-checkpoints` | `65536` tokens; `1` checkpoint |
 | `args.threads` | `10` CPU threads for Qwen and `8` for Inkling |
 | `args.prefill-max-tokens` | `3072` tokens per prefill microbatch |
-| `args.moe-prefill-bank`, `args.moe-decode-bank` | `512` for Flash Next, `256` for Qwen3.6 and `128` for Inkling. Larger prefill banks use more RAM. All presets retain `0` shared slots during decode. |
+| `args.moe-prefill-bank`, `args.moe-decode-bank` | `512` for Flash Next, `256` for Qwen3.6 and Qwen4-35B-A3B and `128` for Inkling. Larger prefill banks use more RAM. All presets retain `0` shared slots during decode. |
 | `args.n-gpu-layers`, `args.flash-attn` | `99`, `on`; expert execution requires Metal |
 | `args.cache-type-k`, `args.cache-type-v` | `q8_0` KV quantization; the Qwen4Exp indexer stores keys only |
 | `args.cache-ram` | `8192` MiB; host memory for saved conversation states that let a returning conversation skip prompt processing. `0` disables it. Lower it to bound worst-case memory use. |

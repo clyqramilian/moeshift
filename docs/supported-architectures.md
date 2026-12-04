@@ -19,6 +19,7 @@ They can also load directly from GGUF, which may require much more memory.
 |---|---|---|
 | Qwen 3.8 Flash Next — `qwen4exp` | GSQ-RCO IQ3_XXS | Short and long prompts tested; regression comparison produced identical replies |
 | Inkling 2 Mini — `inkling2_loop` | Unsloth UD-Q4_K_XL | Available in the setup wizard. Short and long prompts tested with shared loop decode windows and prepared experts on Apple Silicon. See the [Inkling configuration](../configs/inkling-2-mini.json). |
+| Qwen4-35B-A3B — `qwen4exp` | Unsloth UD-Q4_K_XL | Tested with prepared experts on an M6 with 32 GB: short and 15.7K-token prompts, a cached follow-up turn and tool calls with and without thinking. Perplexity over 16 × 512-token chunks: 5.39 on English documentation, 3.25 on C++ code. The appended MTP block is skipped. Not compared against llama.cpp output; loading without prepared experts not tested. See the [Qwen4-35B-A3B configuration](../configs/qwen4-35b-a3b.json). |
 | Qwen3.6-35B-A3B — `qwen35moe` | UD Q6_K XL | Q6_K XL inference tested; cache and expert-operation tests pass; latest model regression comparison pending |
 
 See the [model benchmarks](../README.md#tested-models-and-benchmarks) for measured
