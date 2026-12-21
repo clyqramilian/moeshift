@@ -19,9 +19,12 @@ localhost server.
 | `qwen4exp` | Qwen 3.8 Flash Next | Hybrid attention, hyper-connections, sparse-attention indexer and optional PLE |
 | `qwen35moe` | Qwen3.6-35B-A3B | Hybrid attention with standard residual connections and RMS normalization |
 | `inkling2_loop` | Inkling 2 Mini | Block attention residuals, relative-position attention, short convolutions and a three-pass loop |
+| `nemochonk` | NemoChonk Nano 95B-A7B | Gated delta-net layers with three Householder updates per token, single-KV-head attention with a top-k indexer, latent ungated ReLU² experts and three-stream hyper-connections |
 
-The three architectures share expert loading, mixed-quantization prefill banks, adaptive phase
+The first three architectures share expert loading, mixed-quantization prefill banks, adaptive phase
 changes, protected decode caching and Metal resident/missing execution.
+NemoChonk uses the same expert loading, prefill banks and decode windows. Its ungated
+experts take the generic slot path: no lookahead prediction and no resident/missing split.
 Appended Qwen3.6 MTP blocks are excluded from main-model expert scheduling.
 Inkling uses 48 successive layer visits over 24 physical blocks. The repeated
 visits share source weights and decode windows. Each visit keeps its own KV
