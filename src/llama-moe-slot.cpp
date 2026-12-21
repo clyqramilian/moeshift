@@ -878,8 +878,9 @@ install_timing start_demand(
             if (state.bindings.empty()) {
                 continue;
             }
-            if (!layer.ffn_down_exps ||
-                (!layer.ffn_gate_up_exps && (!layer.ffn_gate_exps || !layer.ffn_up_exps))) {
+            // Ungated experts (up and down only) are valid; a gate without an up is not.
+            if (!layer.ffn_down_exps || (!layer.ffn_gate_up_exps && !layer.ffn_up_exps) ||
+                (layer.ffn_gate_exps && !layer.ffn_up_exps)) {
                 throw std::runtime_error(format("incomplete MoE slot bindings for layer %zu", il));
             }
 

@@ -398,7 +398,7 @@ class RouterTest(RouterFixture):
                                  "--moe-experts", str(self.root / "experts")],
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 1)
-        self.assertIn(b"moe-experts requires a qwen4exp, qwen35moe or inkling2_loop", result.stderr)
+        self.assertIn(b"moe-experts requires a qwen4exp, qwen35moe, inkling2_loop or nemochonk", result.stderr)
         result = subprocess.run([BINARY, "--worker", "--model", str(model)],
                                 capture_output=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)
@@ -413,7 +413,7 @@ class RouterTest(RouterFixture):
                                     env=dict(os.environ, LLAMA_GPU_KEEPALIVE="0"),
                                     capture_output=True, timeout=10)
             self.assertNotEqual(result.returncode, 0)
-            self.assertNotIn(b"moe-experts requires a qwen4exp, qwen35moe or inkling2_loop", result.stderr)
+            self.assertNotIn(b"moe-experts requires a qwen4exp, qwen35moe, inkling2_loop or nemochonk", result.stderr)
             self.assertTrue(b"manifest" in result.stderr or b"requires a build with Metal" in result.stderr,
                             result.stderr)
 
