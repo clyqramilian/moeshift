@@ -1229,7 +1229,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     if (pimpl->moe_experts) {
         if (!llm_arch_supports_les(arch)) {
-            throw std::runtime_error("MoE experts requires qwen4exp, qwen35moe or inkling2_loop");
+            throw std::runtime_error("MoE experts requires qwen4exp, qwen35moe, inkling2_loop or nemochonk");
         }
         if (pimpl->moe_experts->expert_count() != (int32_t) hparams.n_expert ||
             pimpl->moe_experts->expert_used_count() != (int32_t) hparams.n_expert_used) {
@@ -2114,7 +2114,7 @@ int32_t llama_model::moe_experts_layer_count() const {
     if (!pimpl->moe_experts) {
         return 0;
     }
-    return arch == LLM_ARCH_INKLING2_LOOP ? hparams.n_layer : pimpl->moe_experts->layer_count();
+    return arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_NEMOCHONK ? hparams.n_layer : pimpl->moe_experts->layer_count();
 }
 
 int llama_model::moe_physical_layer(int il) const {

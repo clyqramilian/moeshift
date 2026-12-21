@@ -1,0 +1,30 @@
+{
+  "host": "127.0.0.1",
+  "port": 8080,
+  "models": {
+    "nemochonk-nano-95b-a7b": {
+      "args": {
+        "model": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf",
+        "moe-experts": "experts",
+        "alias": "nemochonk-nano-95b-a7b",
+        "ctx-size": 32768,
+        "ctx-checkpoints": 1,
+        "prefill-max-tokens": 1024,
+        "moe-prefill-bank": 512,
+        "moe-decode-bank": 0,
+        "n-gpu-layers": 99,
+        "flash-attn": "on",
+        "threads": 8,
+        "no-mmap": true
+      },
+      "env": {
+        "LLAMA_MOE_QUIET": 1,
+        "LLAMA_GPU_KEEPALIVE": 1,
+        "LLAMA_MOE_DECODE_WINDOW": 12,
+        "LLAMA_MOE_PREFILL_PIPELINE": 1,
+        "LLAMA_MOE_PROTECTED_SLOTS": 0
+      }
+    }
+  },
+  "check-updates": false
+}
