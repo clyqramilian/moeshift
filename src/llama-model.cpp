@@ -264,6 +264,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_falcon_h1(params);
         case LLM_ARCH_INKLING2_LOOP:
             return new llama_model_inkling2_loop(params);
+        case LLM_ARCH_NEMOCHONK:
+            return new llama_model_nemochonk(params);
         case LLM_ARCH_LFM2:
             return new llama_model_lfm2(params);
         case LLM_ARCH_LFM2MOE:
@@ -2327,7 +2329,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     llama_memory_hybrid::layer_filter_cb filter_attn = nullptr;
                     llama_memory_hybrid::layer_filter_cb filter_recr = nullptr;
                     llama_memory_hybrid::layer_filter_cb filter_idx = nullptr;
-                    const bool needs_mem_idx = arch == LLM_ARCH_QWEN4EXP;
+                    const bool needs_mem_idx = arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK;
                     if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_INKLING2_LOOP) {
                         filter_attn = [&](int32_t) { return true; };
                         filter_recr = [&](int32_t) { return true; };
@@ -2707,6 +2709,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_INKLING2_LOOP:
+        case LLM_ARCH_NEMOCHONK:
             return LLAMA_ROPE_TYPE_NONE;
 
         // use what we call a normal RoPE, operating on pairs of consecutive head values

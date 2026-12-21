@@ -31,6 +31,7 @@ bool llama_model_saver_supports_arch(llm_arch arch) {
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_STEP35:
         case LLM_ARCH_INKLING2_LOOP:
+        case LLM_ARCH_NEMOCHONK:
             return false;
         default:
             return true;

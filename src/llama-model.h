@@ -532,6 +532,19 @@ struct llama_layer {
     struct ggml_tensor * indexer_proj     = nullptr;
     struct ggml_tensor * indexer_attn_k   = nullptr;
     struct ggml_tensor * indexer_attn_q_b = nullptr; // note: for lora a/b, not bias
+    struct ggml_tensor * indexer_q_norm   = nullptr;
+    struct ggml_tensor * indexer_q_norm_b = nullptr;
+
+    // nemochonk hyper-connections (3 streams) and the latent MoE
+    struct ggml_tensor * hc_attn_read  = nullptr;
+    struct ggml_tensor * hc_attn_write = nullptr;
+    struct ggml_tensor * hc_attn_mix   = nullptr;
+    struct ggml_tensor * hc_ffn_read   = nullptr;
+    struct ggml_tensor * hc_ffn_write  = nullptr;
+    struct ggml_tensor * hc_ffn_mix    = nullptr;
+    struct ggml_tensor * hc_moe_read   = nullptr;
+    struct ggml_tensor * ffn_pre_exp_norm = nullptr;
+    struct ggml_tensor * ffn_routed_norm  = nullptr;
 
     // gemma4 layer output scale, reused for talkie embedding skip scale
     struct ggml_tensor * out_scale = nullptr;
@@ -622,6 +635,8 @@ struct llama_model {
     std::vector<int32_t> target_layer_ids;
 
     std::vector<llama_layer> layers;
+
+    struct ggml_tensor * hc_head_read = nullptr; // nemochonk
 
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see

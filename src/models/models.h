@@ -1921,6 +1921,29 @@ struct llama_model_qwen35 : public llama_model_base {
 };
 
 
+// Mistral NemoChonk Nano: gated delta-net (GDP, 3 updates per token) and MQA layers with a
+// lightning indexer, latent routed experts, and a 3-stream hyper-connection residual
+struct llama_model_nemochonk : public llama_model_base {
+    llama_model_nemochonk(const struct llama_model_params & params) : llama_model_base(params) {}
+
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_build_delta_net_base {
+        const llama_model & model;
+        llm_graph_input_i * idx_inp = nullptr; // writes the indexer keys, shared by all layers
+
+        graph(const llama_model & model, const llm_graph_params & params);
+
+        ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_qwen4exp : public llama_model_base {
     std::unique_ptr<llama_ssd_rows> ple_reader;
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
