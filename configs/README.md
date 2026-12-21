@@ -1,8 +1,8 @@
 # MoEShift configuration
 
 The wizard uses the following SSD presets. The [standard template](moeshift.json)
-contains the Qwen profiles. The [Inkling template](inkling-2-mini.json) is also
-available as a standalone config.
+contains the Qwen profiles. The [Inkling template](inkling-2-mini.json) and the
+[NemoChonk template](nemochonk-nano-95b.json) are also available as standalone configs.
 
 | Model ID and alias | Prefill slots | Protected slots per layer or visit |
 |---|---:|---:|
@@ -36,7 +36,7 @@ expert banks, growing KV buffers or the GPU keepalive.
 
 Both kinds of model configurations can coexist under `models`. Existing SSD model configurations need
 no migration. Architecture comes from the GGUF, not the alias: `moe-experts`
-requires `qwen4exp`, `qwen35moe` or `inkling2_loop` and a matching manifest. Invalid experts cause
+requires `qwen4exp`, `qwen35moe`, `inkling2_loop` or `nemochonk` and a matching manifest. Invalid experts cause
 an error; the server never silently switches to ordinary loading.
 Qwen models may also use ordinary loading by omitting the expert settings.
 A full Qwen model may require substantially more memory than its SSD model configuration.
@@ -116,6 +116,27 @@ zero shared decode slots and `args.spec-type` set to `none`. The 30 extra
 slots over the six-slot preset add about 1.42 GB of expert storage. The
 packed path skips prediction work and reads missing experts on demand.
 
+## NemoChonk Nano 95B-A7B
+
+NemoChonk support is experimental, and decode is slow (about 11 to 14 tokens/s on an M6 with 32 GiB). It is configured manually; the wizard does not prepare it. Download the
+GSQ-RCO IQ3_XXS GGUF (about 40 GB), then extract and verify the experts
+(about 33 GB) as in the [manual setup](#manual-setup), using the model
+ID `nemochonk-nano-95b-a7b`. Copy the [NemoChonk template](nemochonk-nano-95b.json)
+into your configuration and replace `model` and `moe-experts` with full paths.
+
+The template uses 512 prefill slots, a 12-slot decode window, a 32,768-token
+context and a 1,024-token prefill microbatch, which also bounds the indexer
+scores computed per layer during prefill. Only the sparse-indexer top-k
+attention is used above 2,048 tokens. `LLAMA_MOE_PROTECTED_SLOTS` stays at `0`
+and lookahead prefetch is not enabled: NemoChonk supplies no expert prediction.
+Larger decode windows raised cache hits but not decode speed in single runs. In single runs on an M6 with
+32 GiB, `prefill-max-tokens` 2048 and 3072 raised prefill by about 20% to 30% over 1024 and left decode unchanged;
+their memory use was not measured.
+KV cache quantization is not covered by checks, so the template keeps the default.
+
+The GGUF has no chat template. MoEShift uses its bundled NemoChonk template for
+`/v1/chat/completions`. The MTP draft head and vision are not supported.
+
 ## Images with Qwen4
 
 Download [the Qwen4-35B-A3B BF16 vision projector](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/blob/main/mmproj-Qwen4-35B-A3B-BF16.gguf).
@@ -190,7 +211,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `args.ctx-size`, `args.ctx-checkpoints` | `65536` tokens; `1` checkpoint |
 | `args.threads` | `8` CPU threads for Qwen4 and Inkling, `10` for Flash Next |
 | `args.prefill-max-tokens` | `3072` tokens per prefill microbatch |
-| `args.moe-prefill-bank`, `args.moe-decode-bank` | `256` for Qwen4, `512` for Flash Next and `128` for Inkling. Larger prefill banks use more RAM. All presets retain `0` shared slots during decode. |
+| `args.moe-prefill-bank`, `args.moe-decode-bank` | `256` for Qwen4, `512` for Flash Next and NemoChonk, `128` for Inkling. Larger prefill banks use more RAM. All presets retain `0` shared slots during decode. |
 | `args.n-gpu-layers`, `args.flash-attn` | `99`, `on`; expert execution requires Metal |
 | `args.cache-type-k`, `args.cache-type-v` | `q8_0` KV quantization; the Qwen4Exp indexer stores keys only |
 | `args.no-mmap` | `false` for Qwen4 to enable [selective weight mapping](#selective-weight-mapping) on Apple Silicon; `true` to disable mapping. |
