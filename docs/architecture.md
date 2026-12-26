@@ -321,6 +321,8 @@ The architecture relies on the following invariants:
 - The resident/missing path executes on Metal and respects the missing-read
   completion boundary.
 - Context growth prepares replacement storage before switching live tensors.
+- A new sequence starts with a zero-filled recurrent state row, even if the
+  previous sequence left non-finite values in that row.
 - One response owns the inference lease until its completion or cancellation.
 - Model resources belong to the worker, whose lifetime is bounded by the server.
 

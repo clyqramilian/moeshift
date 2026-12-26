@@ -278,6 +278,7 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             case GGML_OP_DIV:
             case GGML_OP_GLU:
             case GGML_OP_SCALE:
+            case GGML_OP_FILL:
             case GGML_OP_UNARY:
             case GGML_OP_GET_ROWS:
             case GGML_OP_SET_ROWS:

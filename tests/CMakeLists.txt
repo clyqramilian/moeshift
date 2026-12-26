@@ -333,6 +333,10 @@ else()
 endif()
 llama_test(test-les-protected-cache)
 
+llama_build(test-recurrent-reset.cpp)
+target_include_directories(test-recurrent-reset PRIVATE ${CMAKE_SOURCE_DIR}/src)
+llama_test(test-recurrent-reset)
+
 llama_build(test-kv-grow.cpp)
 target_include_directories(test-kv-grow PRIVATE ${CMAKE_SOURCE_DIR}/src)
 llama_test(test-kv-grow)
