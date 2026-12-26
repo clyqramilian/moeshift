@@ -242,6 +242,124 @@ print("reconstructing file: 50%|###| 4.10kB / 8.20kB", flush=True)
         self.assertFalse(temporary.exists())
         self.assertEqual((dest / preset.files[0][0]).read_bytes(), payload)
 
+    def response(self, body, status=200, **headers):
+        response = BytesIO(body)
+        response.status = status
+        response.headers = headers
+        return response
+
+    def test_moved_gguf_reuses_matching_experts_only(self):
+        preset = self.fixture(-1)
+        name = preset.files[0][0]
+        dest = setup.prepare(preset, self.source / name, self.home)
+        moved = self.home / "moved"
+        self.source.rename(moved)
+        setup.prepare(preset, moved / name, self.home)
+        manifest = json.loads((dest / "manifest.json").read_text())
+        self.assertEqual(manifest["source"]["model_files"], [str(moved / name)])
+        self.assertEqual({entry["source_shard"] for entry in manifest["entries"]}, {str(moved / name)})
+
+        other = self.home / "other"
+        other.mkdir()
+        data = bytearray((moved / name).read_bytes())
+        data[-1] ^= 1  # Same size and metadata, different weights.
+        (other / name).write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "Move or delete that folder"):
+            setup.prepare(preset, other / name, self.home)
+        self.assertEqual(json.loads((dest / "manifest.json").read_text()), manifest)
+
+    def test_unfinished_aria2_download_is_rejected(self):
+        preset = self.fixture(-1)
+        path = self.source / preset.files[0][0]
+        path.with_name(path.name + ".aria2").touch()
+        with self.assertRaisesRegex(ValueError, "unfinished aria2"):
+            setup.validate_shard(path, preset, 0)
+
+    def test_proxy_resolves_the_download_host(self):
+        self.mock("subprocess.run", return_value=setup.subprocess.CompletedProcess([], 1))
+        self.mock("onboarding.proxy_bypass", return_value=False)
+        with patch("onboarding.getproxies", return_value={"https": "http://proxy:3128"}):
+            self.assertTrue(setup.can_resolve())
+        with patch("onboarding.getproxies", return_value={}):
+            self.assertFalse(setup.can_resolve())
+
+    def test_dropped_connections_resume(self):
+        target = self.home / "model.gguf"
+        sleep = self.mock("time.sleep")
+        unavailable = setup.HTTPError("https://example.org", 503, "unavailable", {}, None)
+        self.addCleanup(unavailable.close)
+        responses = [self.response(b"ab"), ConnectionResetError("reset"), unavailable,
+                     self.response(b"cd", 206, **{"Content-Range": "bytes 2-3/4"})]
+        with patch("onboarding.urlopen", side_effect=responses) as request:
+            setup.resume_download("https://example.org/model", target, 4)
+        self.assertEqual(target.read_bytes(), b"abcd")
+        self.assertEqual(request.call_args.args[0].headers["Range"], "bytes=2-")
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 4, 8])
+
+    def test_retries_stop_without_progress(self):
+        target = self.home / "model.gguf"
+        self.mock("time.sleep")
+        # A server that ignores Range and always drops at the same byte makes no progress.
+        with patch("onboarding.urlopen", side_effect=lambda *_, **__: self.response(b"ab")) as request, \
+             self.assertRaisesRegex(ValueError, "run moeshift again to resume"):
+            setup.resume_download("https://example.org/model", target, 4)
+        self.assertEqual(request.call_count, 5)
+        self.assertEqual(target.with_suffix(".gguf.part").read_bytes(), b"ab")
+
+        missing = setup.HTTPError("https://example.org", 404, "missing", {}, None)
+        self.addCleanup(missing.close)
+        for fatal in (missing, OSError(setup.errno.ENOSPC, "disk full")):
+            with patch("onboarding.urlopen", side_effect=fatal) as request, self.assertRaises(type(fatal)):
+                setup.resume_download("https://example.org/model", target, 4)
+            self.assertEqual(request.call_count, 1)
+
+    def test_https_fallback_reclaims_the_hf_partial(self):
+        preset = self.fixture(-1)
+        remote, size = preset.files[0]
+        payload = (self.source / remote).read_bytes()
+        library = self.home / "library"
+        stage = library / ".hf" / remote
+        stage.mkdir(parents=True)
+        (stage / ".moeshift-download").touch()
+        partial = stage / "model.incomplete"
+        partial.write_bytes(payload[:len(payload) // 2])
+        self.mock("time.sleep")
+        self.mock("onboarding.hf_download", return_value=False)
+        self.mock("shutil.which", return_value="hf")
+        # Only enough space once the abandoned partial is gone.
+        free = preset.expert_bytes + size - partial.stat().st_blocks * 512
+        self.mock("shutil.disk_usage", return_value=shutil._ntuple_diskusage(0, 0, free))
+        with patch("onboarding.choose", return_value=0), patch("onboarding.urlopen", side_effect=ConnectionError("offline")), \
+             self.assertRaisesRegex(ValueError, "offline"):
+            setup.download(preset, library)
+        self.assertTrue(partial.exists())
+        with patch("onboarding.choose", return_value=0), patch("onboarding.urlopen", return_value=self.response(payload)):
+            setup.download(preset, library)
+        self.assertFalse(stage.exists())
+        self.assertEqual((library / remote).read_bytes(), payload)
+
+    def test_experts_verify_and_forced_extract(self):
+        preset = self.fixture(-1)
+        model = self.source / preset.files[0][0]
+        dest = setup.prepare(preset, model, self.home)
+
+        def arguments(**kwargs):
+            return setup.argparse.Namespace(model=model, experts=dest, out_dir=dest, metadata_only=False,
+                                            force=True, layers=None, **kwargs)
+
+        with self.assertRaisesRegex(SystemExit, "no routed expert tensors"):
+            args = arguments()
+            args.layers = "7"
+            setup.experts.verify(args)
+        self.assertEqual(setup.experts.verify(arguments()), 0)
+
+        def interrupt(*_):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            setup.experts.extract(arguments(), on_layer=interrupt)
+        self.assertFalse((dest / "manifest.json").exists())
+
     def test_interrupted_transfer_keeps_partial(self):
         target = self.home / "model.gguf"
         response = BytesIO(b"ab")

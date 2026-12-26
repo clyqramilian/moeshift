@@ -26,7 +26,9 @@ from contextlib import contextmanager
 from itertools import cycle
 from dataclasses import dataclass
 from http.client import HTTPException
-from urllib.request import Request, urlopen
+from ssl import SSLError
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, getproxies, proxy_bypass, urlopen
 
 import experts
 
@@ -117,6 +119,8 @@ def choose(prompt, choices):
 
 
 def can_resolve():
+    if "https" in getproxies() and not proxy_bypass("huggingface.co"):
+        return True  # The proxy resolves the name; a local lookup may fail by design.
     # getaddrinfo() has no portable deadline. Bound the system resolver in a child.
     try:
         result = subprocess.run([sys.executable, "-c",
@@ -137,6 +141,9 @@ def validate_shard(path, preset, index):
     remote, size = preset.files[index]
     if path.stat().st_size != size:
         raise ValueError(f"Expected {Path(remote).name} ({size:,} bytes).")
+    if path.with_name(path.name + ".aria2").exists():
+        # aria2 allocates the full size up front, so the size check cannot catch this.
+        raise ValueError(f"{path} is an unfinished aria2 download. Finish it first.")
     try:
         reader = experts.GGUFReader(path)
         if index == 0 and experts.scalar(reader, "general.architecture") != preset.arch:
@@ -215,7 +222,11 @@ def transfer_status(done, size, rate):
     print(f"\r{bar} {fraction:5.1%}  {counts}{rate / 1e6:.1f} MB/s  ETA {eta}   ", end="", flush=True)
 
 
-def direct_download(url, target, size, check=None):
+class DownloadInterrupted(ValueError):
+    pass
+
+
+def direct_download(url, target, size, check=None, stale=None):
     partial = target.with_suffix(".gguf.part")
     offset = partial.stat().st_size if partial.exists() else 0
     if offset != size:
@@ -228,6 +239,8 @@ def direct_download(url, target, size, check=None):
                 offset = 0  # The server may ignore Range.
             else:
                 raise ValueError(f"Unexpected HTTP status {response.status}")
+            if stale is not None and stale.exists():
+                shutil.rmtree(stale)  # HTTPS works, so the abandoned hf partial only wastes space.
             done = offset
             start = last = time.monotonic()
             with partial.open("ab" if offset else "wb") as output:
@@ -242,7 +255,7 @@ def direct_download(url, target, size, check=None):
                         last = now
             print()
     if partial.stat().st_size != size:
-        raise ValueError("Download interrupted. Run moeshift again to resume.")
+        raise DownloadInterrupted("download interrupted")
     if check is not None:
         try:
             check(partial)
@@ -250,6 +263,31 @@ def direct_download(url, target, size, check=None):
             partial.unlink()  # A complete but invalid transfer cannot be resumed.
             raise
     partial.rename(target)
+
+
+def resume_download(url, target, size, check=None, stale=None, attempts=5):
+    """Resume dropped transfers; only attempts without new data count towards the limit."""
+    partial = target.with_suffix(".gguf.part")
+    best = partial.stat().st_size if partial.exists() else 0
+    failures = 0
+    while True:
+        try:
+            return direct_download(url, target, size, check, stale)
+        except HTTPError as exc:
+            if exc.code != 429 and exc.code < 500:
+                raise
+            cause = exc
+        except (DownloadInterrupted, HTTPException, URLError, ConnectionError, TimeoutError, SSLError) as exc:
+            cause = exc
+        # A server that ignores Range rewrites the file, so compare with the largest size seen.
+        retained = partial.stat().st_size if partial.exists() else 0
+        failures = 1 if retained > best else failures + 1
+        best = max(best, retained)
+        if failures >= attempts:
+            raise ValueError(f"Download failed ({cause}). The partial file was kept; run moeshift again to resume.") from cause
+        delay = min(60, 2 ** failures)
+        print(f"\nConnection problem ({cause}). Retrying in {delay} s…", flush=True)
+        time.sleep(delay)
 
 
 def hf_download(hf, repo, remote, stage, size, revision):
@@ -300,6 +338,20 @@ def hf_download(hf, repo, remote, stage, size, revision):
     return status == 0
 
 
+def abandoned_stage(folder, remote):
+    """The hf staging folder of a shard that uses HTTPS instead, if MoEShift created it."""
+    stage = folder / ".hf" / Path(remote).name
+    return stage if not stage.is_symlink() and (stage / ".moeshift-download").is_file() else None
+
+
+def https_space(folder, remote, size):
+    partial = (folder / Path(remote).name).with_suffix(".gguf.part")
+    retained = partial.stat().st_size if partial.exists() else 0
+    stale = abandoned_stage(folder, remote)
+    reclaimed = sum(p.lstat().st_blocks * 512 for p in stale.rglob("*")) if stale else 0
+    return size - (retained if retained <= size else 0) - reclaimed
+
+
 def download(preset, folder):
     pending = [(i, remote, size) for i, (remote, size) in enumerate(preset.files)
                if not (folder / Path(remote).name).exists()]
@@ -321,15 +373,15 @@ def download(preset, folder):
         needed = 0 if (folder / "experts").exists() else preset.expert_bytes
         for i, remote, size in pending:
             stage = folder / ".hf" / Path(remote).name
-            if parts[i].exists():
-                retained = parts[i].stat().st_size
-            elif hf and stage.exists():
+            if parts[i].exists() or not hf:
+                needed += https_space(folder, remote, size)
+                continue
+            retained = 0
+            if stage.exists():
                 # A private hf local-dir per shard isolates its resumable transfer.
                 retained = max((p.stat().st_blocks * 512 for p in stage.rglob("*.incomplete")), default=0)
                 if (stage / remote).is_file():
                     retained = (stage / remote).stat().st_size
-            else:
-                retained = 0
             needed += size - retained if retained <= size else size
         check_space(folder, needed)
         for i, remote, size in pending:
@@ -352,11 +404,12 @@ def download(preset, folder):
                 if choose("hf could not finish.", ["Continue with HTTPS", "Exit and retry later"]) == 1:
                     raise SystemExit(1)
                 hf = None
-                # hf and HTTPS partials have different formats. Retain the hf cache for a later retry.
-                check_space(folder, sum(s for _, r, s in pending if not (folder / Path(r).name).exists())
+                # hf and HTTPS partials have different formats. The hf cache goes once HTTPS responds.
+                check_space(folder, sum(https_space(folder, r, s) for _, r, s in pending
+                                        if not (folder / Path(r).name).exists())
                             + (0 if (folder / "experts").exists() else preset.expert_bytes))
-            direct_download(f"https://huggingface.co/{preset.repo}/resolve/{preset.revision}/{remote}?download=true",
-                            target, size, lambda part: validate_shard(part, preset, i))
+            resume_download(f"https://huggingface.co/{preset.repo}/resolve/{preset.revision}/{remote}?download=true",
+                            target, size, lambda part: validate_shard(part, preset, i), abandoned_stage(folder, remote))
 
 
 @contextmanager
@@ -412,9 +465,13 @@ def prepare(preset, model, folder):
 def verify(preset, model, folder):
     manifest = json.loads((folder / "manifest.json").read_text())
     paths = experts.resolve_model_paths(model)
-    if manifest["source"]["model_files"] != list(map(str, paths)):
-        raise ValueError(f"Existing experts in {folder} belong to different GGUF paths.")
-    experts.verify(argparse.Namespace(model=model, experts=folder, layers=None, metadata_only=True), verbose=False)
+    # The runtime ignores the recorded paths. After a move or a new download, matching bytes are enough.
+    moved = manifest["source"]["model_files"] != list(map(str, paths))
+    try:
+        experts.verify(argparse.Namespace(model=model, experts=folder, layers=None, metadata_only=not moved), verbose=False)
+    except SystemExit as exc:
+        raise ValueError(f"Existing experts in {folder} do not match the selected GGUF ({exc}). "
+                         "Move or delete that folder, then run moeshift again.") from exc
     sizes = {}
     for entry in manifest["entries"]:
         name = f"layer_{entry['layer']:03d}.bin"
@@ -423,6 +480,13 @@ def verify(preset, model, folder):
         sizes[name] = sizes.get(name, 0) + entry["exact_byte_length"]
     if sum(sizes.values()) != preset.expert_bytes or any((folder / n).stat().st_size != s for n, s in sizes.items()):
         raise ValueError("Expert files have unexpected sizes.")
+    if moved:
+        manifest["source"]["model_files"] = list(map(str, paths))
+        for entry in manifest["entries"]:
+            entry["source_shard"] = str(paths[entry["source_shard_index"]])
+        with experts.atomic_file(folder / "manifest.json", "w") as output:
+            json.dump(manifest, output, indent=2)
+            output.write("\n")
 
 
 def save_config(path, config, original):
