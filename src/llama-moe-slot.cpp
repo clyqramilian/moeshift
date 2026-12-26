@@ -1492,12 +1492,23 @@ install_timing start_demand(
         return m < 0 ? want_nocache.load(std::memory_order_relaxed) : m != 0;
     }
 
+    /// F_NOCACHE only exists on Darwin; elsewhere expert reads always go through the page cache.
+    static bool set_fd_nocache(int fd, bool on) {
+#ifdef F_NOCACHE
+        return fcntl(fd, F_NOCACHE, on ? 1 : 0) == 0;
+#else
+        (void) fd;
+        (void) on;
+        return true;
+#endif
+    }
+
     /// 把已打开的 experts fd 的 F_NOCACHE 拨到 `on`。只改缓存行为，不动数据。
     void apply_experts_nocache(bool on) {
 #ifndef _WIN32
         std::lock_guard<std::mutex> lock(fd_mutex);
         for (const auto & kv : fds) {
-            if (fcntl(kv.second, F_NOCACHE, on ? 1 : 0) != 0) {
+            if (!set_fd_nocache(kv.second, on)) {
                 moe_log("F_NOCACHE 切换失败: %s", std::strerror(errno));
             }
         }
@@ -1521,7 +1532,7 @@ install_timing start_demand(
         const int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
 #else
         const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (experts_nocache_desired() && fcntl(fd, F_NOCACHE, 1) != 0) {
+        if (fd >= 0 && experts_nocache_desired() && !set_fd_nocache(fd, true)) {
             moe_log("F_NOCACHE 设置失败: %s", std::strerror(errno));
         }
 #endif
