@@ -183,6 +183,8 @@ def extract(args: argparse.Namespace, *, on_layer=None, verbose=True) -> int:
 
     with ExitStack() as stack:
         sources = [stack.enter_context(path.open("rb")) for path in model_paths]
+        # An interrupted --force run must not leave a manifest describing overwritten layers.
+        (out_dir / "manifest.json").unlink(missing_ok=True)
         for index, (layer, layer_entries) in enumerate(sorted(by_layer.items()), 1):
             layer_entries.sort(key=lambda item: FAMILY_ORDER[item["tensor_family"]])
             stride = sum(entry["bytes_per_expert"] for entry in layer_entries)
@@ -236,6 +238,8 @@ def verify(args: argparse.Namespace, *, verbose=True) -> int:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     layers = parse_layers(args.layers)
     expected, metadata = collect_entries(model_paths, layers)
+    if not expected:
+        raise SystemExit("no routed expert tensors found")
     expected_by_name = {entry["tensor_name"]: entry for entry in expected}
     entries = manifest.get("entries", [])
     if layers is not None:
