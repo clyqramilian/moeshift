@@ -12,7 +12,7 @@ Edit the model configuration in `~/.config/moeshift/config.json`:
 |---|---:|---|
 | `args.prefill-max-tokens` | `3072` | Maximum logical batch and physical microbatch size. Smaller batches reduce peak working memory. |
 | `args.moe-prefill-bank` | `512` / `256` | Shared expert slots used during prefill. A larger bank can reduce SSD reads, using more memory. |
-| `args.moe-decode-bank` | `0` | Shared expert slots retained during decode; must be smaller than the prefill bank. Decode windows have a separate allocation. |
+| `args.moe-decode-bank` | `0` | Shared expert slots kept allocated during decode; must be smaller than the prefill bank. Keep `0`: generation only uses the separate decode windows, so larger values hold memory without reducing SSD reads. |
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1` | Overlap prefill expert reads with computation. |
 
 The three `args` entries also accept CLI overrides with the corresponding

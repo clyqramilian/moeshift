@@ -90,7 +90,8 @@ below to configure a model outside the wizard.
 The GSQ-RCO GGUF stores the four per-layer hyper-connection matrices in BF16. They are read for
 every generated token (about 1.26 GB). `tools/moe/convert_hc_q8.py` writes a first shard with
 those matrices in Q8_0 and without the expert tensors, which MoEShift reads from the prepared
-expert files. The second shard is symlinked and the prepared experts are reused.
+expert files. The second shard is symlinked and the prepared experts are reused. Run it from a
+source checkout, or from `$PREFIX/share/moeshift/tools/moe/` in an installation of this fork.
 
 ```sh
 python tools/moe/convert_hc_q8.py ~/.moeshift/models/qwen-3.8-flash-next-rco-gsq-iq3-xxs \
@@ -156,21 +157,30 @@ The SSD presets use a 12-slot decode window and prediction depth 3.
 Positive protected slots require that combination with prefetch enabled.
 The policy scores actual router demand with a 32-step half-life.
 
-| Setting | Default and purpose |
+The table lists the values in the shipped templates. Keep those keys in your
+configuration: an omitted key uses the runtime fallback, which can need more
+memory. The fallbacks are 512 prefill slots for every model, 24 protected slots
+(only active with a 12-slot window and prediction depth 3), lookahead off, 32
+context checkpoints, the model's full training context, `f16` KV types and
+`no-mmap` off. The decode window falls back to 12.
+
+| Setting | Template value and purpose |
 |---|---|
 | `host`, `port` | `127.0.0.1`, `8080`; localhost only |
 | `timeout` | `600` seconds; HTTP read/write timeout for the public server, proxy and worker. Integer in `1..2147483`. Increase it for slow prompt processing or long non-streaming responses. |
+| `check-updates` | `true`; daily check for a newer MoEShift release. `false` disables it, as in the NemoChonk template. |
+| `binary` | Optional path to the worker executable; the running `moeshift` by default |
 | `args.model`, `args.moe-experts` | First GGUF shard (required); matching expert directory/manifest for SSD profiles |
 | `args.alias` | Model ID; must equal its key under `models` |
 | `args.ctx-size`, `args.ctx-checkpoints` | `65536` tokens; `1` checkpoint |
 | `args.threads` | `10` CPU threads for Qwen and `8` for Inkling |
 | `args.prefill-max-tokens` | `3072` tokens per prefill microbatch |
-| `args.moe-prefill-bank`, `args.moe-decode-bank` | `512` for Flash Next and NemoChonk, `256` for Qwen3.6 and `128` for Inkling. Larger prefill banks use more RAM. All presets retain `0` shared slots during decode. |
+| `args.moe-prefill-bank`, `args.moe-decode-bank` | `512` for Flash Next and NemoChonk, `256` for Qwen3.6 and `128` for Inkling. Larger prefill banks use more RAM. A bank smaller than the model's expert count can stop the worker on long prompts unless `prefill-max-tokens` is low enough; the worker warns when it loads. Keep the decode bank at `0`: larger values hold memory without reducing SSD reads. |
 | `args.n-gpu-layers`, `args.flash-attn` | `99`, `on`; expert execution requires Metal |
 | `args.cache-type-k`, `args.cache-type-v` | `q8_0` KV quantization; the Qwen4Exp indexer stores keys only |
 | `args.cache-ram` | `8192` MiB; host memory for saved conversation states that let a returning conversation skip prompt processing. `0` disables it. Lower it to bound worst-case memory use. |
 | `args.no-mmap` | `true` for explicit reads of model weights |
-| `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer |
+| `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer, in `1..1024` |
 | `env.LLAMA_MOE_PROTECTED_SLOTS` | `24` additional protected slots for Qwen and `6` for Inkling. Larger values use more RAM and can reduce SSD reads. Set to `0` to disable the protected tier. |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH` | `1`; enable predictive expert reads |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`, `env.LLAMA_MOE_PREFETCH_READ` | Predict `3` experts, read `2` |

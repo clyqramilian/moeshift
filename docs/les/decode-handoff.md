@@ -284,7 +284,9 @@ Flash Next decode; 0 for prefill). Run `tests/test-moeshift-inference.py` and
 
 - `python3 benchmarks/run.py --config CONFIG` for each mode on the short and
   long payloads (median of three, as the runner reports).
-- `LLAMA_FW_PROBE=1` for per-forward milliseconds and `process()` time.
+- `LLAMA_FW_PROBE=1` for per-forward milliseconds and `process()` time. The
+  router removes such variables, so set them on a directly started worker:
+  `LLAMA_FW_PROBE=1 moeshift --worker --model MODEL --moe-experts EXPERTS ... --port 8081`.
 - Instruments, Metal System Trace: GPU idle gaps between command buffers per
   token, before and after. Expected: the ~160 µs gaps shrink to the time
   between the gate signal and the prefix start.
@@ -295,7 +297,6 @@ Report median tok/s, GPU idle per token and whether outputs matched.
 
 ## Not tested and open questions
 
-- Nothing has run on Metal; `ggml-metal-context.m` has not been compiled.
 - CPU-signal-to-GPU-resume latency and `waitUntilSignaledValue` wake-up latency
   on M-series GPUs are unknown and determine most of the gain.
 - Whether the prefix (shared expert plus resident experts) runs longer than

@@ -105,6 +105,7 @@ install(FILES ${CMAKE_SOURCE_DIR}/configs/moeshift.json ${CMAKE_SOURCE_DIR}/conf
     ${CMAKE_SOURCE_DIR}/configs/nemochonk-nano-95b.json
     DESTINATION share/moeshift COMPONENT moeshift)
 install(FILES ${CMAKE_SOURCE_DIR}/tools/moe/experts.py ${CMAKE_SOURCE_DIR}/tools/moe/onboarding.py
+    ${CMAKE_SOURCE_DIR}/tools/moe/convert_hc_q8.py
     DESTINATION share/moeshift/tools/moe COMPONENT moeshift)
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/gguf-py/gguf
     DESTINATION share/moeshift/gguf-py COMPONENT moeshift
