@@ -336,6 +336,15 @@ static common_chat_msg simple_msg(const std::string & role, const std::string & 
 int main_automated_tests(void) {
     // jinja::enable_debug(true);
 
+    // Qwen4 validates tool schemas before reading message content.
+    {
+        const common_chat_template tmpl(
+            "{% for tool in tools %}{% if tool is not mapping %}"
+            "{{ raise_exception('Expected a function schema dict') }}"
+            "{% endif %}{% endfor %}{{ messages[0].content }}", "", "");
+        assert(tmpl.original_caps().supports_string_content);
+    }
+
     std::vector<llama_chat_message> conversation {
         {"system", "You are a helpful assistant"},
         {"user", "Hello"},
