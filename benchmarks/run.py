@@ -28,8 +28,7 @@ def request(port, path, payload=None, timeout=600):
                            headers={'Content-Type': 'application/json'})
         response = connection.getresponse()
         if response.status == 404 and payload is not None:
-            raise ValueError('The requested model is not in your configuration. Set "model" in '
-                             'benchmarks/short.json and benchmarks/long.json to your configured model ID.')
+            raise ValueError('The requested model is not in your configuration. Pass --model with your model ID.')
         if response.status != 200:
             raise ValueError(f'Server returned HTTP {response.status}; see the local server output.')
         return json.loads(response.read())
@@ -106,7 +105,9 @@ def run(args):
         raise ValueError('Output folder does not exist or is not writable; choose another --output filename.')
     report = {'schema_version': 1, 'protocol': 'moeshift-community-v1', 'benchmarks': []}
     for name in ('short', 'long'):
-        payload = (PAYLOADS / f'{name}.json').read_bytes()
+        original = payload = (PAYLOADS / f'{name}.json').read_bytes()
+        if args.model:
+            payload = json.dumps({**json.loads(payload), 'model': args.model})
         with server(args):
             print(f'{name}: warmup (includes model loading)', flush=True)
             warmup = measure(args.port, payload)
@@ -118,7 +119,7 @@ def run(args):
                   for key in ('wall_ms', 'inference_ms')}
         median.update({key: statistics.median(run['timings'][key] for run in runs)
                        for key in ('prompt_ms', 'predicted_ms', 'prompt_per_second', 'predicted_per_second')})
-        report['benchmarks'].append({'name': name, 'payload_sha256': hashlib.sha256(payload).hexdigest(),
+        report['benchmarks'].append({'name': name, 'payload_sha256': hashlib.sha256(original).hexdigest(),
                                      'warmup': warmup, 'runs': runs, 'median': median})
     # Only allowlisted benchmark fields are saved, never raw responses or config.
     with args.output.open('x', encoding='utf-8') as output:
@@ -131,6 +132,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', default='moeshift', help='MoEShift executable (default: moeshift on PATH)')
     parser.add_argument('--config', help='Optional MoEShift JSON configuration; otherwise normal discovery applies')
+    parser.add_argument('--model', help='Model ID from your configuration (default: the model in the saved requests)')
     parser.add_argument('--port', type=int, default=8080, help='Local server port (default: 8080)')
     parser.add_argument('--output', type=Path, default=PAYLOADS / 'benchmark-results.json')
     args = parser.parse_args()

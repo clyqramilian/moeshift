@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Benchmark runner checks with a local fake MoEShift process; no model needed."""
 
+import hashlib
 import http.server
 import json
 import os
@@ -100,8 +101,8 @@ class BenchmarkTest(unittest.TestCase):
         return [sys.executable, str(RUNNER), '--binary', str(self.binary),
                 '--config', str(self.config), '--port', str(self.port), '--output', str(self.output)]
 
-    def run_benchmark(self):
-        return subprocess.run(self.command(), capture_output=True, text=True, timeout=20)
+    def run_benchmark(self, *args):
+        return subprocess.run(self.command() + list(args), capture_output=True, text=True, timeout=20)
 
     def read_events(self):
         return [json.loads(line) for line in self.events.read_text().splitlines()]
@@ -133,6 +134,16 @@ class BenchmarkTest(unittest.TestCase):
             self.assertFalse(payload['cache_prompt'])
             self.assertFalse(payload['chat_template_kwargs']['enable_thinking'])
 
+    def test_model_option_keeps_the_payload_identity(self):
+        result = self.run_benchmark('--model', 'other')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requests = [e['request'] for e in self.read_events() if 'request' in e]
+        report = json.loads(self.output.read_text())
+        for index, name in enumerate(('short', 'long')):
+            data = (ROOT / f'benchmarks/{name}.json').read_bytes()
+            self.assertEqual(requests[index * 4], {**json.loads(data), 'model': 'other'})
+            self.assertEqual(report['benchmarks'][index]['payload_sha256'], hashlib.sha256(data).hexdigest())
+
     def test_failures_stop_owned_server_without_uploading_errors(self):
         for mode in ('http-error', 'cached', 'invalid'):
             with self.subTest(mode=mode):
@@ -147,7 +158,7 @@ class BenchmarkTest(unittest.TestCase):
         self.config.write_text(json.dumps({'events': str(self.events), 'mode': 'unknown-model'}))
         result = self.run_benchmark()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('benchmarks/short.json', result.stderr)
+        self.assertIn('--model', result.stderr)
         self.assertNotIn('private-user', result.stderr)
 
     def test_server_does_not_inherit_the_terminal(self):
