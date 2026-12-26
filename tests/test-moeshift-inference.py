@@ -115,7 +115,8 @@ if __name__ == "__main__":
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         config = root / "config.json"
-        config.write_text(json.dumps({"host": "127.0.0.1", "port": port, "models": profiles}))
+        config.write_text(json.dumps({"binary": str(binaries / "moeshift"), "host": "127.0.0.1",
+                                      "port": port, "models": profiles}))
         env = {k: v for k, v in os.environ.items() if not k.startswith(("LLAMA_", "GGML_", "LES_", "MB_"))}
         with (root / "server.log").open("w+", errors="replace") as log:
             proc = subprocess.Popen([str(binaries / "moeshift"), "--config", str(config)], env=env, stdout=log, stderr=log)
