@@ -340,6 +340,9 @@ llama_model_deepseek32::graph::graph(const llama_model & model, const llm_graph_
 
                 // mask indexer scores
                 ggml_tensor * indexer_kq_mask = inp_attn_dsa->get_kq_mask_lid();
+                if (indexer_kq_mask->type != GGML_TYPE_F32) {
+                    indexer_kq_mask = ggml_cast(ctx0, indexer_kq_mask, GGML_TYPE_F32); // F16 with flash attention
+                }
                 indexer_score = ggml_add(ctx0, indexer_score, indexer_kq_mask);
                 cb(indexer_score, "indexer_score", il);
 
