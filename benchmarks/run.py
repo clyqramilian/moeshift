@@ -27,6 +27,9 @@ def request(port, path, payload=None, timeout=600):
         connection.request('GET' if payload is None else 'POST', path, body=payload,
                            headers={'Content-Type': 'application/json'})
         response = connection.getresponse()
+        if response.status == 404 and payload is not None:
+            raise ValueError('The requested model is not in your configuration. Set "model" in '
+                             'benchmarks/short.json and benchmarks/long.json to your configured model ID.')
         if response.status != 200:
             raise ValueError(f'Server returned HTTP {response.status}; see the local server output.')
         return json.loads(response.read())
@@ -44,7 +47,8 @@ def server(args):
     if args.config:
         command += ['--config', args.config]
     command += ['--port', str(args.port)]
-    process = subprocess.Popen(command, start_new_session=True)
+    # Without a terminal on stdin, a missing configuration fails instead of opening the setup wizard.
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
     try:
         deadline = time.monotonic() + 60
         while True:
@@ -98,6 +102,8 @@ def measure(port, payload):
 def run(args):
     if args.output.exists():
         raise ValueError('Output already exists; choose a new --output filename.')
+    if not args.output.parent.is_dir() or not os.access(args.output.parent, os.W_OK):
+        raise ValueError('Output folder does not exist or is not writable; choose another --output filename.')
     report = {'schema_version': 1, 'protocol': 'moeshift-community-v1', 'benchmarks': []}
     for name in ('short', 'long'):
         payload = (PAYLOADS / f'{name}.json').read_bytes()

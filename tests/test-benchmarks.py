@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import pty
 import signal
 import socket
 import subprocess
@@ -43,8 +44,8 @@ def fake_server():
             event({'request': body, 'call': calls})
             if config.get('mode') == 'slow':
                 time.sleep(60)
-            if config.get('mode') == 'http-error':
-                self.send_response(500)
+            if config.get('mode') in ('http-error', 'unknown-model'):
+                self.send_response(500 if config['mode'] == 'http-error' else 404)
                 self.end_headers()
                 self.wfile.write(b'/Users/private-user/secret-model')
                 return
@@ -70,7 +71,7 @@ def fake_server():
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, stop)
-    event({'started': os.getpid()})
+    event({'started': os.getpid(), 'stdin_tty': sys.stdin.isatty()})
     if config.get('mode') == 'exit':
         return
     with http.server.HTTPServer(('127.0.0.1', port), Handler) as server:
@@ -141,6 +142,31 @@ class BenchmarkTest(unittest.TestCase):
                 self.assertFalse(self.output.exists())
                 self.assertNotIn('private-user', result.stderr)
                 self.assertIn('stopped', self.read_events()[-1])
+
+    def test_unknown_model_names_the_payload_files(self):
+        self.config.write_text(json.dumps({'events': str(self.events), 'mode': 'unknown-model'}))
+        result = self.run_benchmark()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('benchmarks/short.json', result.stderr)
+        self.assertNotIn('private-user', result.stderr)
+
+    def test_server_does_not_inherit_the_terminal(self):
+        # A terminal on stdin would let a missing configuration open the setup wizard.
+        self.config.write_text(json.dumps({'events': str(self.events), 'mode': 'exit'}))
+        master, slave = pty.openpty()
+        try:
+            subprocess.run(self.command(), stdin=slave, capture_output=True, timeout=20)
+        finally:
+            os.close(master)
+            os.close(slave)
+        self.assertFalse(self.read_events()[0]['stdin_tty'])
+
+    def test_missing_output_folder_fails_before_starting(self):
+        self.output = self.directory / 'missing' / 'report.json'
+        result = self.run_benchmark()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Output folder', result.stderr)
+        self.assertFalse(self.events.exists())
 
     def test_occupied_port_is_untouched(self):
         with socket.socket() as sock:
