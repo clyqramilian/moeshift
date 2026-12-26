@@ -1452,11 +1452,6 @@ install_timing start_demand(
                 return;
             }
         }
-        ok = true;
-        base = min_off;
-        stride = st;
-        path = p;
-
         order.resize(bindings.size());
         for (size_t i = 0; i < bindings.size(); ++i) {
             order[i] = i;
@@ -1464,6 +1459,19 @@ install_timing start_demand(
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             return bindings[a].entry->offset < bindings[b].entry->offset;
         });
+
+        // One preadv fills all families back to back, so a gap would load shifted weights.
+        size_t end = min_off;
+        for (const size_t i : order) {
+            if (bindings[i].entry->offset != end) {
+                return;
+            }
+            end += bindings[i].entry->bytes_per_expert;
+        }
+        ok = true;
+        base = min_off;
+        stride = st;
+        path = p;
     }
 
     static void finalize_pack(layer_state & state) {
@@ -1544,7 +1552,7 @@ install_timing start_demand(
     }
 
     // read one contiguous file span into several disjoint buffers, adjusting the iovecs on partial reads
-    void readv_span(int fd, size_t offset, const struct iovec * iov, int niov) {
+    void readv_span(int fd, const std::string & path, size_t offset, const struct iovec * iov, int niov) {
         GGML_ASSERT(niov > 0 && niov <= kMoeSsdMaxIov);
         {
             size_t n = 0;
@@ -1588,8 +1596,9 @@ install_timing start_demand(
                 continue;
             }
             if (result <= 0) {
-                throw std::runtime_error(format(
-                    "failed to read MoE experts at offset %zu", offset + done));
+                const std::string cause = result == 0 ? "unexpected end of file" : std::strerror(errno);
+                throw std::runtime_error(format("failed to read MoE experts file '%s' at offset %zu: %s",
+                    path.c_str(), offset + done, cause.c_str()));
             }
             done += (size_t) result;
         }
@@ -1704,7 +1713,7 @@ install_timing start_demand(
         }
 
         const int64_t t0 = now_ns();
-        readv_span(fd, offset, iov, n_iov);
+        readv_span(fd, path, offset, iov, n_iov);
         const int64_t dt = now_ns() - t0;
         stats.pread_ns.fetch_add(dt, std::memory_order_relaxed);
         stats.n_bytes.fetch_add(nbytes, std::memory_order_relaxed);
@@ -1908,7 +1917,7 @@ install_timing start_demand(
             const int64_t start = now_ns();
             try {
                 struct iovec span = { prefill_data, bytes };
-                readv_span(fd, layers[layer].pack_base, &span, 1);
+                readv_span(fd, layers[layer].pack_path, layers[layer].pack_base, &span, 1);
             } catch (const std::exception & e) {
                 prefill_error = e.what();
             }
@@ -2949,7 +2958,7 @@ void llama_moe_slot_runtime::process(
         }
         if (slot < 0) {
             throw std::runtime_error(format(
-                "layer %d requires more than %d unique experts in one graph; reduce ubatch or increase --moe-slot-bank",
+                "layer %d requires more than %d unique experts in one graph; increase moe-prefill-bank or lower prefill-max-tokens",
                 layer, alloc_hi - alloc_lo));
         }
 
