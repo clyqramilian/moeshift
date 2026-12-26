@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  # Runners have few cores: spinning OpenMP threads slow the tiny test graphs down a lot.
+  OMP_WAIT_POLICY: passive
+  CMAKE_FLAGS: >-
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_UI=OFF
+    -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=ON
+  NATIVE_TESTS: >-
+    test-les-protected-cache test-indexer-keys test-kv-grow test-kv-state-compat test-recurrent-reset
+    test-moeshift-update test-chat-template test-jinja test-quantize-fns test-llama-archs
+
+jobs:
+  # Checks everything that needs neither Metal nor a model.
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: |
+          cmake -S . -B build $CMAKE_FLAGS
+          cmake --build build -j "$(nproc)" --target moeshift llama-completion $NATIVE_TESTS
+      - name: Native tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R "^(${NATIVE_TESTS// /|})$"
+      - name: Router, setup, benchmark and synthetic inference tests
+        run: &python-tests |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --quiet ./gguf-py
+          .venv/bin/python tests/test-moeshift-router.py build/bin/moeshift
+          .venv/bin/python tests/test-moeshift-onboarding.py
+          .venv/bin/python tests/test-benchmarks.py
+          .venv/bin/python tests/test-moeshift-inference.py build/bin
+
+  # The supported platform: compiles the Metal backend and the runtime that depends on it.
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      METAL_TESTS: test-les-active-ranges test-metal-moe-phases test-metal-hc-fusion test-ssd-rows
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: |
+          cmake -S . -B build $CMAKE_FLAGS -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF
+          cmake --build build -j "$(sysctl -n hw.ncpu)" --target moeshift llama-completion $NATIVE_TESTS $METAL_TESTS
+      - name: Native tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R "^(${NATIVE_TESTS// /|})$"
+      - name: Router, setup, benchmark and synthetic inference tests
+        run: *python-tests
+      # Hosted runners expose a virtual GPU. Reported, but not required, until it is known to support these.
+      - name: Metal tests
+        continue-on-error: true
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R "^(${METAL_TESTS// /|})$"
