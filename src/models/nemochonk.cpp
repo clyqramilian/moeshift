@@ -291,8 +291,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
         g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
     }
 
-    // a token is r delta-net steps: the decay acts on the first one, the query reads after the last one
-    q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
+    // a token is r delta-net steps: the decay acts on the first one, only the read of the last one is kept
+    // (repeated rather than left-padded, which Metal does not support and would run on the CPU)
+    q = ggml_repeat_4d(ctx0, q, d, h, r, n_tokens);
     g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
 
     // the delta-net kernel expects a square state, so the value rows are padded
