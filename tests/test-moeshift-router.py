@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import subprocess
@@ -31,6 +32,10 @@ def fake_worker():
         args[key] = True if key == "--no-mmap" else next(values)
     if args["--model"].endswith("fail.gguf"):
         return 1
+    if args["--model"].endswith("slow.gguf"):
+        signal.signal(signal.SIGTERM, lambda *_: None)  # Loading does not react to SIGTERM.
+        threading.Event().wait(30)
+        return 1
     log_path = os.environ["MOESHIFT_ROUTER_TEST_LOG"]
 
     def log(event):
@@ -49,13 +54,21 @@ def fake_worker():
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             log("request_start")
-            time.sleep(body.get("delay", 0))
+            deadline = time.monotonic() + body.get("delay", 0)
+            while (remaining := deadline - time.monotonic()) > 0:
+                if select.select([self.connection], [], [], remaining)[0]:
+                    log("client_gone")  # The request is complete, so only a disconnect is readable.
+                    return
             self.send_response(200)
             if body.get("stream"):
                 self.send_header("Content-Type", "text/event-stream")
+                if body.get("crash"):
+                    self.send_header("Content-Length", "1000")  # Makes a truncated body detectable, as chunks do.
                 self.end_headers()
                 self.wfile.write(b'data: {"first":true}\n\n')
                 self.wfile.flush()
+                if body.get("crash"):
+                    os.kill(os.getpid(), signal.SIGKILL)
                 for _ in range(body.get("chunks", 1)):
                     time.sleep(body.get("chunk_delay", 0.6))
                     self.wfile.write(b"data: {}\n\n")
@@ -153,6 +166,40 @@ class RouterFixture(unittest.TestCase):
             return response.status, json.loads(response.read())
         finally:
             conn.close()
+
+    def restart(self):
+        self.stop()
+        self.path.write_text(json.dumps(self.config))
+        self.proc = subprocess.Popen([BINARY, "--config", str(self.path)],
+                                     env=dict(os.environ, MOESHIFT_ROUTER_TEST_LOG=str(self.events)),
+                                     stdout=self.log, stderr=self.log)
+        self.wait_until(lambda: self.request("GET", "/health")[0] == 200)
+
+    def wait_until(self, ready, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                if ready():
+                    return
+            except OSError:
+                pass
+            time.sleep(0.05)
+        self.fail("Condition not met in time")
+
+    def logged(self, event):
+        return self.events.exists() and f'"event": "{event}"' in self.events.read_text()
+
+    def post(self, body):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+        return conn
+
+    def rejected(self, *args):
+        self.path.write_text(json.dumps(self.config))
+        result = subprocess.run([BINARY, "--config", str(self.path), *args], capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        return result.stderr
 
     def infer(self, name, path="/v1/chat/completions"):
         status, body = self.request("POST", path, {"model": name, "messages": []})
@@ -298,6 +345,81 @@ class RouterTest(RouterFixture):
         result = subprocess.run([BINARY, "--config", str(self.path), "--port", "0"], capture_output=True, timeout=5)
         self.assertIn(b"port must be in 1..65535", result.stderr)
         self.assertNotIn(b"host", result.stderr)
+
+    def test_disconnect_cancels_the_worker_request(self):
+        # The worker has sent nothing yet, as during prompt processing or a non-streaming reply.
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.events.unlink(missing_ok=True)
+                conn = self.post({"model": "a", "stream": stream, "delay": 10})
+                self.wait_until(lambda: self.logged("request_start"))
+                conn.close()
+                self.wait_until(lambda: self.logged("client_gone"), 3)
+                self.infer("a")
+
+    def test_worker_crash_during_stream_is_reported(self):
+        response = self.post({"model": "a", "stream": True, "crash": True}).getresponse()
+        events = [line[6:] for line in response.read().splitlines() if line.startswith(b"data: ")]
+        self.assertEqual(json.loads(events[0]), {"first": True})
+        self.assertIn("proxy error:", json.loads(events[-1])["error"]["message"])
+
+    def test_stop_while_loading_is_immediate(self):
+        self.config["models"]["a"]["args"]["model"] = "slow.gguf"
+        self.restart()
+        self.post({"model": "a"})
+        self.log.flush()
+        self.wait_until(lambda: "loading a" in (self.root / "router.log").read_text())
+        time.sleep(0.5)  # Let the worker install its signal handler.
+        start = time.monotonic()
+        self.stop()
+        self.assertLess(time.monotonic() - start, 5)
+
+    def test_second_signal_ends_a_stalled_shutdown(self):
+        conn = self.post({"model": "a", "stream": True, "chunks": 100, "chunk_delay": 0.2})
+        conn.getresponse().read(1)
+        self.proc.send_signal(signal.SIGINT)
+        time.sleep(0.5)
+        self.proc.send_signal(signal.SIGINT)
+        self.assertEqual(self.proc.wait(timeout=3), -signal.SIGINT)
+        for event in map(json.loads, self.events.read_text().splitlines()):
+            if event["event"] == "start":  # The real worker watches its parent; the fake one does not.
+                os.kill(event["pid"], signal.SIGKILL)
+
+    def test_occupied_port_is_named(self):
+        self.assertIn(f"Cannot listen on 127.0.0.1:{self.port}", self.rejected())
+
+    def test_integer_options(self):
+        args = self.config["models"]["a"]["args"]
+        for key, value in (("ctx-size", "32k"), ("ctx-size", "4,096"), ("threads", "abc"),
+                           ("n-gpu-layers", "9x"), ("moe-prefill-bank", "1.5")):
+            with self.subTest(key=key, value=value):
+                previous, args[key] = args[key], value
+                self.assertIn(f'model "a": {key} must be an integer', self.rejected())
+                args[key] = previous
+                self.assertIn(f"{key} must be an integer", self.rejected("--" + key, value))
+        args["n-gpu-layers"] = "all"
+        self.restart()
+        self.assertEqual(self.infer("a")["args"]["--n-gpu-layers"], "all")
+
+    def test_configuration_errors_name_the_setting(self):
+        for args, message in ((("--port", "abc"), "Invalid value for --port: abc"),
+                              (("--no-mmap", "yes"), "Invalid value for --no-mmap: yes")):
+            self.assertIn(message, self.rejected(*args))
+        profile = self.config["models"]["b"]
+        profile["args"]["flash-attn"] = True
+        self.assertIn('model "b": flash-attn must be a string or integer', self.rejected())
+        profile["args"]["flash-attn"] = "auto"
+        del profile["args"]["alias"]
+        self.assertIn('model "b": args.alias is required', self.rejected())
+
+    def test_decode_window_default_and_validation(self):
+        env = self.config["models"]["a"]["env"]
+        for value in (0, "off", 2000):
+            env["LLAMA_MOE_DECODE_WINDOW"] = value
+            self.assertIn("LLAMA_MOE_DECODE_WINDOW must be an integer in 1..1024", self.rejected())
+        del env["LLAMA_MOE_DECODE_WINDOW"]
+        self.restart()
+        self.assertEqual(self.infer("a")["env"]["LLAMA_MOE_DECODE_WINDOW"], "12")
 
     def test_routing_environment_reuse_failure_recovery_and_cleanup(self):
         self.assertFalse(self.events.exists(), "Models must load lazily")
@@ -480,7 +602,7 @@ class TimeoutTest(RouterFixture):
                                  {"Content-Type": "application/json"})
                     response = conn.getresponse()
                     self.assertEqual(response.status, 500)
-                    self.assertIn(b"proxy error:", response.read())
+                    self.assertIn("proxy error:", json.loads(response.read())["error"]["message"])
                     self.assertLess(time.monotonic() - start, 2)
                 finally:
                     conn.close()

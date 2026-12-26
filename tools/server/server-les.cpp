@@ -14,6 +14,7 @@
 #include "gguf.h"
 #include "../../src/llama-arch.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -48,12 +49,19 @@ public:
 
 static volatile std::sig_atomic_t stop_requested = 0;
 
-static void handle_signal(int) {
+static void handle_signal(int sig) {
     stop_requested = 1;
+    std::signal(sig, SIG_DFL); // A second signal ends a shutdown that waits for a stalled client.
 }
+
+// The logger is asynchronous: without a flush, the reason for a failed start can be lost.
+struct log_flush {
+    ~log_flush() { common_log_flush(common_log_main()); }
+};
 
 int main(int argc, char ** argv) {
     common_log_set_application(common_log_main(), "moeshift");
+    log_flush flush_on_return;
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 
@@ -171,6 +179,16 @@ int main(int argc, char ** argv) {
                 !llm_arch_supports_les(llm_arch_from_string(gguf_get_val_str(metadata.get(), key)))) {
             std::cerr << "moeshift: moe-experts requires a qwen4exp, qwen35moe, inkling2_loop or nemochonk GGUF model\n";
             return 1;
+        }
+        // A microbatch can route to this many experts per layer. All of them must fit at once.
+        const auto number = [&](const std::string & name) -> int64_t {
+            const auto id = gguf_find_key(metadata.get(), (std::string(gguf_get_val_str(metadata.get(), key)) + name).c_str());
+            return id >= 0 && gguf_get_kv_type(metadata.get(), id) == GGUF_TYPE_UINT32 ? gguf_get_val_u32(metadata.get(), id) : 0;
+        };
+        const int64_t needed = std::min(number(".expert_count"), number(".expert_used_count") * params.les_prefill_max_tokens);
+        if (params.les_prefill_bank < needed) {
+            std::cerr << "moeshift: warning: moe-prefill-bank " << params.les_prefill_bank << " is below " << needed
+                      << ", so a long prompt can stop the worker; increase it or lower prefill-max-tokens\n";
         }
 #ifndef LLAMA_LES_METAL_KEEPALIVE
         std::cerr << "moeshift: expert streaming requires a build with Metal\n";

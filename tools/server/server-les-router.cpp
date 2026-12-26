@@ -42,6 +42,18 @@ void check_keys(const json & value, const std::set<std::string> & allowed) {
     }
 }
 
+json parse_override(const std::string & key, const std::string & value) {
+    auto result = json::parse(value, nullptr, false);
+    require(!result.is_discarded(), "Invalid value for " + key + ": " + value);
+    return result;
+}
+
+bool is_integer(std::string value) {
+    if (value[0] == '-') value.erase(0, 1);
+    // Nine digits always fit the worker's std::stoi, which ignores trailing characters.
+    return !value.empty() && value.size() <= 9 && value.find_first_not_of("0123456789") == std::string::npos;
+}
+
 std::string scalar(const json & value) {
     require(value.is_string() || value.is_number_integer(), "Expected a string or integer");
     auto result = value.is_string() ? value.get<std::string>() : value.dump();
@@ -90,7 +102,8 @@ struct les_worker {
         if (!running()) {
             return;
         }
-        kill(pid, SIGTERM);
+        // A loading worker only notices SIGTERM once the load is over.
+        kill(pid, model.empty() ? SIGKILL : SIGTERM);
         const auto deadline = std::chrono::steady_clock::now() + 10s;
         while (running() && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(50ms);
@@ -144,6 +157,9 @@ struct les_worker {
             }
         }
         env["LLAMA_MOE_F_NOCACHE"] = "0";
+        if (profile.at("args").contains("moe-experts")) {
+            env.emplace("LLAMA_MOE_DECODE_WINDOW", "12"); // Adaptive decode cannot run without a window.
+        }
         std::vector<std::string> environment;
         for (const auto & item : env) {
             environment.push_back(item.first + "=" + item.second);
@@ -192,7 +208,7 @@ void apply_overrides(json & config, int argc, char ** argv) {
                           [&](const auto & item) { return !expert_only.count(item.first); });
     for (const auto & [key, value] : overrides) {
         if (key == "--port" || key == "--timeout") {
-            config[key.substr(2)] = json::parse(value);
+            config[key.substr(2)] = parse_override(key, value);
             continue;
         }
         require(key.size() > 2 && key.substr(0, 2) == "--", "Expected an option");
@@ -202,7 +218,7 @@ void apply_overrides(json & config, int argc, char ** argv) {
             }
             const auto env = env_options.find(key);
             if (env != env_options.end()) profile["env"][env->second] = value;
-            else if (key == "--no-mmap") profile["args"]["no-mmap"] = json::parse(value);
+            else if (key == "--no-mmap") profile["args"]["no-mmap"] = parse_override(key, value);
             else profile["args"][key.substr(2)] = value;
         }
     }
@@ -246,9 +262,15 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         "LLAMA_MOE_PREFETCH_READ", "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
         "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET",
         "LLAMA_MOE_DECODE_HANDOFF"};
-    for (const auto & entry : models.items()) {
+    const std::set<std::string> integer_args{"ctx-size", "ctx-checkpoints", "prefill-max-tokens",
+        "moe-prefill-bank", "moe-decode-bank", "n-gpu-layers", "threads"};
+    for (const auto & entry : models.items()) try {
         scalar(entry.key());
         check_keys(entry.value(), {"args", "env"});
+        for (const auto & key : {"model", "alias"}) {
+            require(entry.value().contains("args") && entry.value().at("args").contains(key),
+                    std::string("args.") + key + " is required");
+        }
         const auto & args = entry.value().at("args");
         const auto env = entry.value().value("env", json::object());
         check_keys(args, moeshift_model_options);
@@ -268,11 +290,22 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         for (const auto & arg : args.items()) {
             if (arg.key() == "no-mmap") {
                 require(arg.value().is_boolean(), "no-mmap must be a boolean");
-            } else {
-                scalar(arg.value());
+                continue;
             }
+            require(arg.value().is_string() || arg.value().is_number_integer(), arg.key() + " must be a string or integer");
+            const auto value = scalar(arg.value());
+            const bool gpu_layers = arg.key() == "n-gpu-layers" && (value == "auto" || value == "all");
+            require(!integer_args.count(arg.key()) || gpu_layers || is_integer(value), arg.key() + " must be an integer");
         }
-        for (const auto & value : env.items()) { scalar(value.value()); }
+        for (const auto & value : env.items()) {
+            require(value.value().is_string() || value.value().is_number_integer(), value.key() + " must be a string or integer");
+            scalar(value.value());
+        }
+        if (env.contains("LLAMA_MOE_DECODE_WINDOW")) {
+            const auto window = scalar(env.at("LLAMA_MOE_DECODE_WINDOW"));
+            require(is_integer(window) && std::stoi(window) >= 1 && std::stoi(window) <= 1024,
+                    "LLAMA_MOE_DECODE_WINDOW must be an integer in 1..1024");
+        }
         if (args.contains("cache-ram")) {
             // CLI overrides arrive as strings; -1 (unlimited) is not offered.
             const auto mib = scalar(args.at("cache-ram"));
@@ -295,6 +328,8 @@ void validate_config(const json & config, const std::filesystem::path & base, st
                     "Protected LRFU cache requires decode window 12 and enabled prefetch depth 3; set protected slots to 0 to disable it");
         }
         aliases.insert(alias);
+    } catch (const std::exception & e) {
+        throw std::runtime_error("model \"" + entry.key() + "\": " + e.what());
     }
 }
 #endif
@@ -384,7 +419,8 @@ int run_les_router(const char * config_path, const volatile std::sig_atomic_t & 
         };
         http.post("/v1/chat/completions", infer);
         http.post("/v1/completions", infer);
-        require(http.start(), "HTTP startup failed");
+        require(http.start(), "Cannot listen on " + params.hostname + ":" + std::to_string(params.port) +
+                "; is another server using this port? Set port or pass --port N");
         http.is_ready.store(true);
         std::cerr << "moeshift: version " << MOESHIFT_VERSION << '\n';
         if (isatty(STDERR_FILENO)) {

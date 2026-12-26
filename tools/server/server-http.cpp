@@ -439,8 +439,9 @@ bool server_http_context::start() {
     thread = std::thread([this] { pimpl->srv->listen_after_bind(); });
     srv->wait_until_ready();
 
+    const auto url_host = hostname.find(':') == std::string::npos ? hostname : "[" + hostname + "]"; // IPv6
     listening_address = is_sock ? string_format("unix://%s", hostname.c_str())
-                                : string_format("%s://%s:%d", is_ssl ? "https" : "http", hostname.c_str(), port);
+                                : string_format("%s://%s:%d", is_ssl ? "https" : "http", url_host.c_str(), port);
     return true;
 }
 
